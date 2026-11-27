@@ -2878,8 +2878,10 @@ static int glm_pack_generate(const Options& o) {
     //   qwen35 (Qwen3.8 / Ornith / Qwen3.8-27B / Ling / Inkling 2 - its drafter's context too, not with --parallel;
     //   Glm5Model::q35_slot_*: the snapshot and every attention cache's rows up to it): host RAM first (pinned; STRATA_GLM_SLOT_RAM_GB, default a quarter of the memory free at the first
     //   slot, at most 8 GB, and never below 8 GB of the machine's memory free), then files.
-    //   DeepSeek V4 / V4.1 and Hy4: none (the live snapshot only) - not tried, so no "not implemented" line a request.
-    // STRATA_GLM_SLOTS=<n> slots (default 4, qwen35 8; 0 off: one conversation in the model, as before), for
+    //   deepseek41 (DeepSeek V4.1 Flash; Glm5Model::dsv41_slot_*: the snapshot, the four KV slots' rows and index keys
+    //   up to it, Engram's history): host RAM first as qwen35's, then files.  One GPU.
+    //   DeepSeek V4 and Hy4: none (the live snapshot only) - not tried, so no "not implemented" line a request.
+    // STRATA_GLM_SLOTS=<n> slots (default 4, qwen35 / deepseek41 8; 0 off: one conversation in the model, as before), for
     // conversations of STRATA_GLM_SLOT_MIN tokens or more (1024), files in STRATA_GLM_SLOT_DIR (default <pack>/slots,
     // emptied at start), at most STRATA_GLM_SLOT_GB on disk (16) and never below 8 GB free.  Text only: a
     // conversation with pictures is not set aside.  A conversation belongs to the API key it came with (GEN key
@@ -2897,14 +2899,26 @@ static int glm_pack_generate(const Options& o) {
     const bool q35_path = model.fast() && model.geometry().qwen35();
     std::string q35_slot_why;
     const bool q35_slot_ok = q35_path && model.q35_slot_supported(q35_slot_why);
+    const bool v41_path = model.fast() && model.geometry().dsv4() && model.geometry().v41;
+    std::string v41_slot_why;
+    const bool v41_slot_ok = v41_path && model.dsv41_slot_supported(v41_slot_why);
+    // the model's own save / load into one host buffer (q35_slot_*, dsv41_slot_*): the RAM tier, then files
+    const bool ram_slots = q35_path || v41_path;
     // (MemT: one conversation in the model - a kept conversation's KV belongs to the memory it was read with)
-    int slot_max = model.fast() && !model.geometry().dsv4() && !model.geometry().is_hy4() && (!q35_path || q35_slot_ok) &&
-                           !model.geometry().memt &&
+    int slot_max = model.fast() && (!model.geometry().dsv4() || v41_slot_ok) && !model.geometry().is_hy4() &&
+                           (!q35_path || q35_slot_ok) && !model.geometry().memt &&
                            !strata::core::env_on("STRATA_GLM_NO_REUSE")
-                       ? (int) env_num("STRATA_GLM_SLOTS", q35_path ? 8 : 4)
+                       ? (int) env_num("STRATA_GLM_SLOTS", ram_slots ? 8 : 4)
                        : 0;
     if (q35_path && !q35_slot_ok && !strata::core::env_on("STRATA_GLM_NO_REUSE") && env_num("STRATA_GLM_SLOTS", 8) > 0)
         std::fprintf(stderr, "qwen35 slots: off (%s) - one conversation in the model, as before\n", q35_slot_why.c_str());
+    if (v41_path && !v41_slot_ok && !strata::core::env_on("STRATA_GLM_NO_REUSE") && env_num("STRATA_GLM_SLOTS", 8) > 0)
+        std::fprintf(stderr, "deepseek41 slots: off (%s) - one conversation in the model, as before\n",
+                     v41_slot_why.c_str());
+    // a slot's size, its save and its load on the RAM-tier paths
+    const auto ram_slot_bytes = [&](int64_t n) -> uint64_t {
+        return q35_path ? model.q35_slot_bytes(n) : v41_path ? model.dsv41_slot_bytes(n) : 0;
+    };
     const size_t slot_min = (size_t) std::max(1.0, env_num("STRATA_GLM_SLOT_MIN", 1024));
     // STRATA_GLM_SLOT_KEEP=1: the slots outlive the engine - the folder is not emptied at start (its files are indexed
     // and kept when they belong to this model), the conversations are set aside on disk when the engine ends (QUIT
@@ -2917,7 +2931,7 @@ static int glm_pack_generate(const Options& o) {
     // sizes) and whether the draft block is loaded.  The split itself is checked by slot_load (each part's layers).
     const std::string slot_identity = [&] {
         std::ostringstream id;
-        id << (q35_path ? "abyss-q35-slot-1" : "maya-session-1") << " engine=" << STRATA_VERSION
+        id << (q35_path ? "abyss-q35-slot-1" : v41_path ? "abyss-v41-slot-1" : "maya-session-1") << " engine=" << STRATA_VERSION
            << " mtp=" << (model.has_mtp() ? 1 : 0);
         std::error_code ec;
         for (const char* f : {"index.txt", "dense.bin", "native_experts.txt"})
@@ -2936,33 +2950,35 @@ static int glm_pack_generate(const Options& o) {
         sc.max_slots = slot_max;
         sc.min_tokens = slot_min;
         sc.disk_cap = (uint64_t) (env_num("STRATA_GLM_SLOT_GB", 16) * 1073741824.0);
-        // the RAM tier: qwen35 only (GLM's slot_load reads its files); STRATA_GLM_SLOT_RAM_GB=0 files only
-        sc.ram_cap_gb = q35_path ? env_num("STRATA_GLM_SLOT_RAM_GB", -1) : 0;
+        // the RAM tier: qwen35 and deepseek41 (GLM's slot_load reads its files); STRATA_GLM_SLOT_RAM_GB=0 files only
+        sc.ram_cap_gb = ram_slots ? env_num("STRATA_GLM_SLOT_RAM_GB", -1) : 0;
         sc.dir = getenv("STRATA_GLM_SLOT_DIR") ? fs::path(getenv("STRATA_GLM_SLOT_DIR")) : fs::path(o.glm_pack) / "slots";
         sc.keep = slot_keep;
         sc.days = env_num("STRATA_GLM_SLOT_DAYS", 7);
         sc.identity = slot_identity;
         sc.max_context = o.max_context;
-        sc.tag = q35_path ? "qwen35 slots" : "glm slots";
+        sc.tag = q35_path ? "qwen35 slots" : v41_path ? "deepseek41 slots" : "glm slots";
         sl::Store::Hooks h;
         // NOTE lines on stdout: the server shows them in its own log (what happens to the conversations)
         h.note = [&](const std::string& m) {
             if (o.serve) std::printf("NOTE sessions: %s\n", m.c_str());
         };
-        if (q35_path) {
+        if (ram_slots) {
             h.save = [&](std::string& e) -> sl::BufP {
                 const int64_t n = model.snapshot_pos();
-                const uint64_t bytes = n > 0 ? model.q35_slot_bytes(n) : 0;
+                const uint64_t bytes = n > 0 ? ram_slot_bytes(n) : 0;
                 if (bytes == 0) {
                     e = "no snapshot";
                     return nullptr;
                 }
                 sl::BufP b = slot_store.alloc(bytes);
-                if (!model.q35_slot_save(b->wdata(), bytes, e)) return nullptr;
+                if (!(q35_path ? model.q35_slot_save(b->wdata(), bytes, e) : model.dsv41_slot_save(b->wdata(), bytes, e)))
+                    return nullptr;
                 return b;
             };
             h.load_mem = [&](const sl::Buf& b, int64_t n, std::string& e) {
-                return model.q35_slot_load(b.data(), b.size(), n, e);
+                return q35_path ? model.q35_slot_load(b.data(), b.size(), n, e)
+                                : model.dsv41_slot_load(b.data(), b.size(), n, e);
             };
             h.mem_available = [] { return strata::core::Glm5Model::host_mem_available(); };
             h.pinned_alloc = [](uint64_t n) { return strata::core::Glm5Model::host_pinned_alloc((size_t) n); };
@@ -2982,7 +2998,7 @@ static int glm_pack_generate(const Options& o) {
     const auto slot_put = [&](const char* why) {
         if (slot_max <= 0 || snap_in_slot || snap_tokens.size() < slot_min || snap_img_hash != kNoImages ||
             snap_abl != abl_def) return;
-        const uint64_t hint = q35_path ? model.q35_slot_bytes((int64_t) snap_tokens.size()) : 0;
+        const uint64_t hint = ram_slots ? ram_slot_bytes((int64_t) snap_tokens.size()) : 0;
         if (slot_store.put(snap_tokens, snap_ns, snap_sess, why, hint)) snap_in_slot = true;
     };
     // the longest slot this prompt continues (this request's API key's), back in the model: the tokens it covers
