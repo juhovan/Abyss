@@ -507,6 +507,14 @@ public:
     uint64_t q35_slot_bytes(int64_t n) const;
     bool q35_slot_save(uint8_t* dst, uint64_t bytes, std::string& err);
     bool q35_slot_load(const uint8_t* src, uint64_t bytes, int64_t n, std::string& err);
+    /// Conversation slots on the deepseek41 path (DeepSeek V4.1 Flash; dsv41_fast_path.cu), the same contract: the
+    /// snapshot (dsv4_snap_: each layer's window ring and the four KV slots' pending pairs), the four KV slots'
+    /// compressed rows and index keys up to the snapshot's position, and Engram's per-position history, in one host
+    /// buffer of dsv41_slot_bytes(n).  One GPU, text only.
+    bool dsv41_slot_supported(std::string& why) const;
+    uint64_t dsv41_slot_bytes(int64_t n) const;
+    bool dsv41_slot_save(uint8_t* dst, uint64_t bytes, std::string& err);
+    bool dsv41_slot_load(const uint8_t* src, uint64_t bytes, int64_t n, std::string& err);
     /// The machine's available memory (MemAvailable; 0 unknown) and pinned host buffers (null: none) for the slots.
     static int64_t host_mem_available();
     static void* host_pinned_alloc(size_t bytes);
@@ -1364,6 +1372,9 @@ public:
     size_t q35_snap_bytes() const;                         // (q35_snap_h_'s size)
     // the device runs a qwen35 slot of n positions holds after its header and the snapshot, in file order
     void q35_slot_runs(int64_t n, std::vector<std::pair<void*, size_t>>& out) const;
+    size_t dsv41_snap_bytes() const;                       // (dsv4_snap_'s size on deepseek41)
+    // the device runs a deepseek41 slot of n positions holds after its header and the snapshot, in file order
+    void dsv41_slot_runs(int64_t n, std::vector<std::pair<void*, size_t>>& out) const;
     bool q4x_mix(const float* norm, const WSlot& down, const WSlot& up, const WSlot* inject, const float* out,
                  const float* inj_prev, float* inj_out, float* x, void* xq, std::string& err);
     bool q4x_mix5(const float* norm, const WSlot& down, const WSlot& up, const WSlot* inject, const float* out,

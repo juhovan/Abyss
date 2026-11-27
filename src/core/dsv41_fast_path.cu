@@ -1425,4 +1425,217 @@ bool Glm5Model::dsv41_head(std::string& err) {
     return true;
 }
 
+// ---------------------------------------------------------------- conversation slots (STRATA_GLM_SLOTS)
+// A conversation set aside while others run (program/conv_slots.hpp: host RAM first, then files).  What a deepseek41
+// conversation is, at its snapshot's position n:
+//   * the snapshot (dsv4_snap_copy): each layer's window ring and the four KV slots' pending pairs - what later
+//     positions overwrite;
+//   * the four KV slots' compressed rows and index keys: a row is written once, at its own position's row (ratio 2:
+//     p / 2, ratio 1: p), so rows 0 .. n / ratio are still the conversation's own after its answer ran on past n
+//     (one row more than complete: a row half written is the pending pair's, which the snapshot restores);
+//   * Engram's history (V41Engram::hist, the compressed id a position): the n-grams of later positions read it.
+// Everything else on this path is a token's own (the index scores, the candidate blocks, the hyper-connections' pre,
+// the Engram rows in flight).  A slot put back is the live state and the snapshot, as a conversation's own snapshot
+// restore leaves them, so the same tokens follow.  The layout: a header, the snapshot, the device runs, the history.
+namespace {
+constexpr uint64_t kV41SlotMagic = 0x31534C5331345644ull;   // "DV41SLS1"
+constexpr size_t kV41SlotHdr = 5 * 8;                         // magic, n, layout hash, snapshot bytes, history bytes
+}  // namespace
+
+bool Glm5Model::dsv41_slot_supported(std::string& why) const {
+    if (!g_.v41 || fast_ == nullptr || dsv41_state_ == nullptr || v41_eng_ == nullptr) {
+        why = "not the deepseek41 fast path";
+        return false;
+    }
+    if (split_next_ != nullptr || next_port_ != nullptr || l0_ != 0 || l1_ != g_.n_layers) {
+        why = "the model is split across GPUs";
+        return false;
+    }
+    for (int il = 0; il < g_.n_layers; ++il)
+        if (g_.is_recr(il)) {   // (snapshot_save would keep KDA states in snap_ too: not in a slot)
+            why = "a recurrent layer";
+            return false;
+        }
+    return true;
+}
+
+size_t Glm5Model::dsv41_snap_bytes() const {
+    // dsv4_snap_copy's deepseek41 runs: every layer's window ring, then each KV slot's pending ring
+    const size_t D = (size_t) g_.head_dim;
+    size_t b = 0;
+    for (int il = l0_; il < l1_; ++il) b += (size_t) ds_ring_ * D * 2;
+    for (int sl = 0; sl < 4; ++sl)
+        if (fast_->v41_pend[sl] != nullptr) b += (size_t) FastState::kV41PendRing * 2 * D * 4;
+    return b;
+}
+
+void Glm5Model::dsv41_slot_runs(int64_t n, std::vector<std::pair<void*, size_t>>& out) const {
+    out.clear();
+    const FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    const size_t D = (size_t) g.head_dim, K = (size_t) g.idx_key, ctx = (size_t) std::max<int64_t>(max_ctx_, 1);
+    int ratio[4] = {0, 0, 0, 0};
+    for (int il = 0; il < g.n_layers; ++il)
+        if (g.kv_src[(size_t) il]) ratio[g.kv_slot[(size_t) il]] = g.ratio(il);
+    for (int s = 0; s < 4; ++s) {
+        if (ratio[s] <= 0 || F->v41_comp[s] == nullptr) continue;
+        const size_t cap = ctx / (size_t) ratio[s] + 1;   // (dsv41_alloc's rows)
+        const size_t rows = std::min(cap, (size_t) n / (size_t) ratio[s] + 1);
+        out.push_back({(void*) F->v41_comp[s], rows * D * 2});
+        out.push_back({(void*) F->v41_idx[s], rows * K * 2});
+    }
+}
+
+uint64_t Glm5Model::dsv41_slot_bytes(int64_t n) const {
+    std::string why;
+    if (n <= 0 || n > max_ctx_ || !dsv41_slot_supported(why)) return 0;
+    std::vector<std::pair<void*, size_t>> runs;
+    dsv41_slot_runs(n, runs);
+    uint64_t b = kV41SlotHdr + dsv41_snap_bytes() + (uint64_t) n * sizeof(int32_t);
+    for (const auto& r : runs) b += r.second;
+    return b;
+}
+
+namespace {
+// what a slot's runs must match: the snapshot's size, the context, and the runs' count and sizes at 1 and 4097 positions
+uint64_t v41_layout_hash(size_t snap_b, int64_t max_ctx,
+                         const std::function<void(int64_t, std::vector<std::pair<void*, size_t>>&)>& runs) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) h = (h ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ull;
+    };
+    mix(snap_b);
+    mix((uint64_t) max_ctx);
+    std::vector<std::pair<void*, size_t>> r;
+    for (const int64_t n : {(int64_t) 1, (int64_t) 4097}) {
+        runs(n, r);
+        mix(r.size());
+        for (const auto& x : r) mix(x.second);
+    }
+    return h;
+}
+}  // namespace
+
+bool Glm5Model::dsv41_slot_save(uint8_t* dst, uint64_t bytes, std::string& err) {
+    const int64_t n = snap_pos_;
+    auto* E = (V41Engram*) v41_eng_;
+    if (n <= 0 || dsv4_snap_ == nullptr || E == nullptr) {
+        err = "no snapshot to save";
+        return false;
+    }
+    if (bytes != dsv41_slot_bytes(n) || (size_t) n > E->hist.size()) {
+        err = "the slot's size differs from this model's";
+        return false;
+    }
+    FastState* F = fast_;
+    cudaSetDevice(dev_);
+    cudaDeviceSynchronize();   // (every write of the rows done: the prompt's streams, the answer's tokens)
+    const size_t snap_b = dsv41_snap_bytes();
+    std::vector<std::pair<void*, size_t>> runs;
+    dsv41_slot_runs(n, runs);
+    const uint64_t hash = v41_layout_hash(snap_b, max_ctx_, [&](int64_t k, std::vector<std::pair<void*, size_t>>& o) {
+        dsv41_slot_runs(k, o);
+    });
+    const size_t hist_b = (size_t) n * sizeof(int32_t);
+    const int64_t hdr[5] = {(int64_t) kV41SlotMagic, n, (int64_t) hash, (int64_t) snap_b, (int64_t) hist_b};
+    std::memcpy(dst, hdr, kV41SlotHdr);
+    uint8_t* at = dst + kV41SlotHdr;
+    if (cudaMemcpyAsync(at, dsv4_snap_, snap_b, cudaMemcpyDeviceToHost, F->cs) != cudaSuccess) {
+        cudaGetLastError();
+        err = "the snapshot did not copy back";
+        return false;
+    }
+    at += snap_b;
+    for (const auto& r : runs) {
+        if (r.second > 0 && cudaMemcpyAsync(at, r.first, r.second, cudaMemcpyDeviceToHost, F->cs) != cudaSuccess) {
+            cudaGetLastError();
+            err = "the caches did not copy back";
+            return false;
+        }
+        at += r.second;
+    }
+    std::memcpy(at, E->hist.data(), hist_b);
+    if (cudaStreamSynchronize(F->cs) != cudaSuccess) {
+        cudaGetLastError();
+        err = "the caches did not copy back";
+        return false;
+    }
+    return true;
+}
+
+bool Glm5Model::dsv41_slot_load(const uint8_t* src, uint64_t bytes, int64_t n, std::string& err) {
+    std::string why;
+    if (!dsv41_slot_supported(why)) {
+        err = why;
+        return false;
+    }
+    auto* E = (V41Engram*) v41_eng_;
+    int64_t hdr[5] = {};
+    if (bytes < kV41SlotHdr) {
+        err = "not a slot of this model";
+        return false;
+    }
+    std::memcpy(hdr, src, kV41SlotHdr);
+    const size_t snap_b = dsv41_snap_bytes();
+    const uint64_t hash = v41_layout_hash(snap_b, max_ctx_, [&](int64_t k, std::vector<std::pair<void*, size_t>>& o) {
+        dsv41_slot_runs(k, o);
+    });
+    const size_t hist_b = (size_t) std::max<int64_t>(n, 0) * sizeof(int32_t);
+    if ((uint64_t) hdr[0] != kV41SlotMagic || hdr[1] != n || n <= 0 || n > max_ctx_ || (uint64_t) hdr[2] != hash ||
+        (uint64_t) hdr[3] != snap_b || (uint64_t) hdr[4] != hist_b || (size_t) n > E->hist.size() ||
+        bytes != dsv41_slot_bytes(n)) {
+        err = "not a slot of this model";
+        return false;
+    }
+    FastState* F = fast_;
+    cudaSetDevice(dev_);
+    // the Engram readers idle (the background reader, the prompt path's prefetch and stores belong to the
+    // conversation that ran last), then the device
+    if (!engram_sync(*E, err)) return false;
+    engram_pf_stop(*E);
+    if (E->s_cur || E->s_next) engram_store_drop(*E);
+    cudaDeviceSynchronize();
+    if (dsv4_snap_ == nullptr && cudaMalloc(&dsv4_snap_, snap_b) != cudaSuccess) {   // (as dsv4_snap_copy allocates it)
+        cudaGetLastError();
+        dsv4_snap_ = nullptr;
+        err = "the snapshot did not allocate";
+        return false;
+    }
+    const uint8_t* at = src + kV41SlotHdr;
+    if (cudaMemcpyAsync(dsv4_snap_, at, snap_b, cudaMemcpyHostToDevice, F->cs) != cudaSuccess) {
+        cudaGetLastError();
+        snap_pos_ = -1;
+        err = "the slot did not read back";
+        return false;
+    }
+    at += snap_b;
+    std::vector<std::pair<void*, size_t>> runs;
+    dsv41_slot_runs(n, runs);
+    for (const auto& r : runs) {
+        if (r.second > 0 && cudaMemcpyAsync(r.first, at, r.second, cudaMemcpyHostToDevice, F->cs) != cudaSuccess) {
+            cudaGetLastError();
+            snap_pos_ = -1;
+            err = "the slot did not read back";
+            return false;
+        }
+        at += r.second;
+    }
+    std::memcpy(E->hist.data(), at, hist_b);
+    if (cudaStreamSynchronize(F->cs) != cudaSuccess) {
+        cudaGetLastError();
+        snap_pos_ = -1;
+        err = "the slot did not read back";
+        return false;
+    }
+    snap_pos_ = n;
+    // the snapshot into the live state, as a conversation's own snapshot is restored (it also sets the position and
+    // resets the drafter)
+    if (!snapshot_restore()) {
+        snap_pos_ = -1;
+        err = "the snapshot did not restore";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace strata::core
