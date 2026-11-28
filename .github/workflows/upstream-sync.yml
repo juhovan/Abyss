@@ -1,0 +1,118 @@
+# Fork only (juhovan/Abyss): follows zephel01/Abyss releases for the patch branch (v41-conv-slots: an upstream
+# release tag plus our commits). When upstream has a newer release, the patch is rebased onto it and pushed as
+# sync/upstream, one PR (base: the patch branch) says what changed and whether the rebase was clean, and a clean
+# rebase gets the prebuilt engine built (its artifact is what the GPU test runs). Releasing is fork-release.yml,
+# after that test. Do not merge the PR with the button: fork-release.yml moves the patch branch to it.
+name: upstream-sync
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "upstream tag to sync to (default: the latest release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+
+env:
+  # (gh in a fork defaults to the parent repository: every PR, run and release stays here)
+  GH_REPO: ${{ github.repository }}
+  UPSTREAM: zephel01/Abyss
+  PATCH_BRANCH: v41-conv-slots
+  SYNC_BRANCH: sync/upstream
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ env.PATCH_BRANCH }}
+      - name: Rebase the patch onto the newest upstream release
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q "https://github.com/$UPSTREAM.git" '+refs/tags/v*:refs/tags/v*'
+          base=$(git describe --tags --abbrev=0 --exclude='*-slots*' "origin/$PATCH_BRANCH")
+          new=${WANT:-$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)}
+          echo "base=$base new=$new"
+          echo "base=$base" >> "$GITHUB_OUTPUT"; echo "new=$new" >> "$GITHUB_OUTPUT"
+          if [ "$base" = "$new" ]; then echo "state=current" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # already synced to this tag: nothing new
+          if git fetch -q origin "$SYNC_BRANCH" 2>/dev/null && \
+             [ "$(git describe --tags --abbrev=0 --exclude='*-slots*' FETCH_HEAD 2>/dev/null)" = "$new" ] && \
+             git merge-base --is-ancestor "$new" FETCH_HEAD; then
+            echo "state=done" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          n=$(git rev-list --count "$base..origin/$PATCH_BRANCH")
+          git switch -q -C "$SYNC_BRANCH" "origin/$PATCH_BRANCH"
+          if git rebase -q --onto "$new" "$base" "$SYNC_BRANCH"; then
+            echo "state=clean" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > /tmp/conflicts
+            git rebase --abort
+            # nothing to test: the branch is the upstream tag alone, the PR says which files need a hand rebase
+            git switch -q -C "$SYNC_BRANCH" "$new"
+            echo "state=conflict" >> "$GITHUB_OUTPUT"
+          fi
+          echo "patches=$n" >> "$GITHUB_OUTPUT"
+          git push -q --force origin "$SYNC_BRANCH"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Open or update the PR
+        if: steps.sync.outputs.state == 'clean' || steps.sync.outputs.state == 'conflict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.sync.outputs.base }}
+          NEW: ${{ steps.sync.outputs.new }}
+          STATE: ${{ steps.sync.outputs.state }}
+          N: ${{ steps.sync.outputs.patches }}
+          SHA: ${{ steps.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Upstream [$UPSTREAM](https://github.com/$UPSTREAM) released **$NEW**; \`$PATCH_BRANCH\` is on **$BASE**."
+            echo
+            if [ "$STATE" = clean ]; then
+              echo "✅ The $N patch commit(s) rebased cleanly onto $NEW: \`$SYNC_BRANCH\` = \`${SHA:0:12}\`. The prebuilt engine for it is building ([prebuilt runs](https://github.com/$GITHUB_REPOSITORY/actions/workflows/prebuilt.yml?query=branch%3A${SYNC_BRANCH//\//%2F}))."
+              echo
+              echo "Next: GPU-test that artifact (slot test, image test, decode bench), then run **fork-release** with \`version: $NEW\`. It moves \`$PATCH_BRANCH\` here, tags \`$NEW-slots.1\` and builds the release. Don't merge this PR with the button."
+            else
+              echo "❌ The rebase onto $NEW conflicts in:"
+              echo; sed 's/^/- `/; s/$/`/' /tmp/conflicts; echo
+              echo "\`$SYNC_BRANCH\` is the bare upstream tag for now. Rebase by hand: \`git rebase --onto $NEW $BASE $PATCH_BRANCH\` (into \`$SYNC_BRANCH\`), resolve, push \`$SYNC_BRANCH\`, then GPU-test and run **fork-release**."
+            fi
+            echo
+            echo "Upstream changes: [$BASE...$NEW](https://github.com/$UPSTREAM/compare/$BASE...$NEW)"
+            echo
+            echo "<details><summary>Release notes of $NEW</summary>"; echo
+            gh api "repos/$UPSTREAM/releases/tags/$NEW" --jq .body | head -c 50000
+            echo; echo "</details>"
+          } > /tmp/body.md
+          title="Upstream $NEW ($STATE rebase of $PATCH_BRANCH)"
+          pr=$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file /tmp/body.md
+          else
+            gh pr create --base "$PATCH_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file /tmp/body.md
+          fi
+      - name: Build the engine for a clean rebase
+        if: steps.sync.outputs.state == 'clean'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run prebuilt.yml --ref "$SYNC_BRANCH"

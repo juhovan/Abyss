@@ -1,0 +1,59 @@
+# Fork only (juhovan/Abyss): releases a GPU-tested sync/upstream (upstream-sync.yml). Moves the patch branch to it,
+# tags v<upstream>-slots.<n> there and starts prebuilt.yml on the tag, which attaches the engine to the release;
+# trollaus/abyss-image's Renovate then proposes the new version. Run it by hand, only after the GPU test.
+name: fork-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "the upstream tag sync/upstream is based on, e.g. v1.3.225"
+        required: true
+      n:
+        description: "the fork release number for that upstream version"
+        required: true
+        default: "1"
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  # (gh in a fork defaults to the parent repository: every PR, run and release stays here)
+  GH_REPO: ${{ github.repository }}
+  PATCH_BRANCH: v41-conv-slots
+  SYNC_BRANCH: sync/upstream
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: sync/upstream
+      - name: Move the patch branch and tag the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          N: ${{ inputs.n }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q "https://github.com/zephel01/Abyss.git" "+refs/tags/$VERSION:refs/tags/$VERSION"
+          base=$(git describe --tags --abbrev=0 --exclude='*-slots*' HEAD)
+          [ "$base" = "$VERSION" ] || { echo "::error::$SYNC_BRANCH is on $base, not $VERSION"; exit 1; }
+          [ "$(git rev-list --count "$VERSION..HEAD")" -ge 1 ] || { echo "::error::$SYNC_BRANCH has no patch commits on $VERSION"; exit 1; }
+          tag="$VERSION-slots.$N"
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null && { echo "::error::$tag exists"; exit 1; }
+          git push -q --force origin "HEAD:refs/heads/$PATCH_BRANCH"
+          git tag -a "$tag" -m "$VERSION + DeepSeek V4.1 conversation slots (STRATA_GLM_SLOTS)"
+          git push -q origin "refs/tags/$tag"
+          # (a tag pushed with GITHUB_TOKEN starts no workflow: dispatch the release build on it)
+          gh workflow run prebuilt.yml --ref "$tag"
+          pr=$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number // empty')
+          [ -n "$pr" ] && gh pr close "$pr" --comment "Released as $tag (\`$PATCH_BRANCH\` moved here)."
+          echo "released $tag at $(git rev-parse --short HEAD)"
