@@ -2958,16 +2958,36 @@ static int glm_pack_generate(const Options& o) {
     const strata::kernels::BiasSet* req_bias = nullptr;
     const strata::kernels::BiasSet* req_bias_ans = nullptr;
     uint64_t snap_img_hash = 1469598103934665603ull;
-    const auto img_hash = [&](size_t len) {
-        uint64_t h = 1469598103934665603ull;   // FNV-1a over the positions and rows inside [0, len)
-        const size_t E = (size_t) model.geometry().n_embd;
-        for (size_t k = 0; k < cur_img_pos.size() && (size_t) cur_img_pos[k] < len; ++k) {
-            const unsigned char* b = (const unsigned char*) (cur_img_rows.data() + k * E);
-            for (size_t j = 0; j < E * sizeof(float); ++j) h = (h ^ b[j]) * 1099511628211ull;
-            h = (h ^ (uint64_t) cur_img_pos[k]) * 1099511628211ull;
+    // The pictures of the request being read, hashed once: after each image token (cur_img_pos ascending) the FNV-1a
+    // hash of the positions and rows up to it.  A prefix's hash is the last mark inside it (the hash the loop over
+    // [0, len) gave before, without reading the rows again for every length asked); snap_img_marks: the snapshot's.
+    using ImgMarks = std::vector<std::pair<int64_t, uint64_t>>;
+    ImgMarks cur_img_marks, snap_img_marks;
+    const auto img_marks = [&]() -> const ImgMarks& {
+        if (cur_img_marks.size() != cur_img_pos.size()) {   // (cleared with cur_img_pos: once a request)
+            cur_img_marks.clear();
+            cur_img_marks.reserve(cur_img_pos.size());
+            uint64_t h = 1469598103934665603ull;
+            const size_t E = (size_t) model.geometry().n_embd;
+            for (size_t k = 0; k < cur_img_pos.size(); ++k) {
+                const unsigned char* b = (const unsigned char*) (cur_img_rows.data() + k * E);
+                for (size_t j = 0; j < E * sizeof(float); ++j) h = (h ^ b[j]) * 1099511628211ull;
+                h = (h ^ (uint64_t) cur_img_pos[k]) * 1099511628211ull;
+                cur_img_marks.emplace_back(cur_img_pos[k], h);
+            }
         }
-        return h;
+        return cur_img_marks;
     };
+    const auto marks_count = [](const ImgMarks& m, size_t len) {   // the image tokens inside [0, len)
+        return (size_t) (std::lower_bound(m.begin(), m.end(), len,
+                                          [](const std::pair<int64_t, uint64_t>& a, size_t l) { return (size_t) a.first < l; }) -
+                         m.begin());
+    };
+    const auto marks_hash = [&](const ImgMarks& m, size_t len) {
+        const size_t n = marks_count(m, len);
+        return n == 0 ? 1469598103934665603ull : m[n - 1].second;
+    };
+    const auto img_hash = [&](size_t len) { return marks_hash(img_marks(), len); };
     // CONVERSATION SLOTS (the fast path; strata/program/conv_slots.hpp): a request that does not continue the
     // conversation in the model first sets that conversation aside, then takes back the slot it does continue -
     // chats, and an agent's main thread and its subagents, that interleave no longer re-read each other's prompts.
@@ -2981,7 +3001,10 @@ static int glm_pack_generate(const Options& o) {
     // STRATA_GLM_SLOTS=<n> slots (default 4, qwen35 / deepseek41 8; 0 off: one conversation in the model, as before), for
     // conversations of STRATA_GLM_SLOT_MIN tokens or more (1024), files in STRATA_GLM_SLOT_DIR (default <pack>/slots,
     // emptied at start), at most STRATA_GLM_SLOT_GB on disk (16) and never below 8 GB free.  Text only: a
-    // conversation with pictures is not set aside.  A conversation belongs to the API key it came with (GEN key
+    // conversation with pictures is not set aside - except deepseek41's (the fork's: an agent that reads screenshots
+    // beside others read its whole conversation again every turn): its slot carries the hash of the pictures inside
+    // it, and only a prompt with the same pictures in the same places takes it back (not with STRATA_GLM_SLOT_KEEP: a
+    // kept slot's file does not carry the hash).  A conversation belongs to the API key it came with (GEN key
     // slot_ns=, the server's): another key's requests never take it back, nor continue it in the model.
     namespace sl = strata::program::slots;
     constexpr uint64_t kNoImages = 1469598103934665603ull;   // img_hash() of a prefix without pictures
@@ -3092,23 +3115,32 @@ static int glm_pack_generate(const Options& o) {
         if (!slot_store.start(sc, std::move(h))) slot_max = 0;
     }
     // the conversation in the model (its snapshot, snap_tokens) into a slot
+    // (a slot's pictures for the store: 0 = none, else the hash)
+    const bool slot_img = v41_path && !slot_keep;
+    const auto slot_tag = [&](uint64_t h) { return h == kNoImages ? (uint64_t) 0 : h; };
     const auto slot_put = [&](const char* why) {
-        if (slot_max <= 0 || snap_in_slot || snap_tokens.size() < slot_min || snap_img_hash != kNoImages ||
-            snap_abl != abl_def) return;
+        if (slot_max <= 0 || snap_in_slot || snap_tokens.size() < slot_min ||
+            (snap_img_hash != kNoImages && !slot_img) || snap_abl != abl_def) return;
         const uint64_t hint = ram_slots ? ram_slot_bytes((int64_t) snap_tokens.size()) : 0;
-        if (slot_store.put(snap_tokens, snap_ns, snap_sess, why, hint)) snap_in_slot = true;
+        // the snapshot's pictures inside a prefix (its own length: snap_img_hash, whatever the marks hold)
+        const sl::ImgAt at = [&](size_t len) {
+            return slot_tag(len >= snap_tokens.size() ? snap_img_hash : marks_hash(snap_img_marks, len));
+        };
+        if (slot_store.put(snap_tokens, snap_ns, snap_sess, why, hint, slot_img ? &at : nullptr)) snap_in_slot = true;
     };
     // the longest slot this prompt continues (this request's API key's), back in the model: the tokens it covers
     // (0: none)
     const auto slot_take = [&](const std::vector<int32_t>& prompt) -> size_t {
-        if (slot_max <= 0 || !cur_img_pos.empty()) return 0;
+        if (slot_max <= 0 || (!cur_img_pos.empty() && !slot_img)) return 0;
         std::vector<int32_t> t;
         bool failed = false;
-        const size_t len = slot_store.take(prompt, req_ns, req_sess, t, failed);
+        const sl::ImgAt at = [&](size_t len) { return slot_tag(img_hash(len)); };   // this prompt's pictures inside a slot
+        const size_t len = slot_store.take(prompt, req_ns, req_sess, t, failed, slot_img ? &at : nullptr);
         if (failed) snap_tokens.clear();
         if (len == 0) return 0;
         snap_tokens = std::move(t);
-        snap_img_hash = kNoImages;
+        snap_img_hash = img_hash(len);   // (kNoImages without pictures inside it; the store matched it to the slot's)
+        snap_img_marks.assign(img_marks().begin(), img_marks().begin() + (long) marks_count(img_marks(), len));
         snap_in_slot = true;
         snap_ns = req_ns;
         snap_sess = req_sess;
@@ -3219,6 +3251,8 @@ static int glm_pack_generate(const Options& o) {
             if (model.snapshot_save()) {
                 snap_tokens.assign(prompt.begin(), prompt.begin() + (long) snap_at);
                 snap_img_hash = img_hash(snap_tokens.size());
+                snap_img_marks.assign(img_marks().begin(),
+                                      img_marks().begin() + (long) marks_count(img_marks(), snap_tokens.size()));
                 snap_in_slot = false;
                 snap_ns = req_ns;
                 snap_sess = req_sess;
@@ -5218,6 +5252,7 @@ static int glm_pack_generate(const Options& o) {
             lp_ctx.clear();   // a generation saves its own state over LOGP's
             cur_img_pos.clear();
             cur_img_rows.clear();
+            cur_img_marks.clear();   // (img_marks hashes this request's pictures when first asked)
             bool mrope_set = false;
             if (cmd == "GENI") {
                 std::string why;
@@ -5236,6 +5271,7 @@ static int glm_pack_generate(const Options& o) {
                 if (!ge.empty()) {
                     cur_img_pos.clear();
                     cur_img_rows.clear();
+                    cur_img_marks.clear();
                     std::printf("ERR %s\n", ge.c_str());
                     std::fflush(stdout);
                     continue;
