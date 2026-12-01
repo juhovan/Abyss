@@ -182,6 +182,33 @@ int main() {
         CHECK(files == 2);
     }
 
+    {   // pictures (ImgAt): the same tokens around other pictures are another conversation's
+        Fake m;
+        sl::Store st;
+        CHECK(st.start(config(root / "img", 4, 0), hooks(m, st, false, 0)));
+        const auto A = seq(0, 100), A2 = cat(A, seq(700, 30));
+        std::vector<int32_t> t;
+        bool failed = false;
+        // x: pictures from token 40 on (their hash 11 inside the first 110 tokens, 12 with a later one); y: others
+        const sl::ImgAt x = [](size_t len) { return len <= 40 ? (uint64_t) 0 : len <= 110 ? (uint64_t) 11 : (uint64_t) 12; };
+        const sl::ImgAt y = [](size_t len) { return len <= 40 ? (uint64_t) 0 : (uint64_t) 33; };
+        m.live = A;
+        CHECK(st.put(A, 0, 0, "", 0, &x));
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed, &y) == 0);   // the same tokens, other pictures
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed) == 0);       // ... or none
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed, &x) == A.size() && t == A && m.live == A && !failed);
+        m.live = A;
+        CHECK(st.put(A, 0, 0, "", 0, &y));                             // the other conversation: kept beside it
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed, &x) == A.size());
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed, &y) == A.size());
+        m.live = A2;
+        CHECK(st.put(A2, 0, 0, "", 0, &x));                            // x's went on: its earlier state is superseded
+        CHECK(st.take(cat(A2, seq(9, 4)), 0, 0, t, failed, &x) == A2.size() && m.live == A2);
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed, &x) == 0);
+        CHECK(st.take(cat(A, seq(9, 4)), 0, 0, t, failed, &y) == A.size() && m.live == A);   // ... y's is not
+        st.finish();
+    }
+
     {   // the RAM tier: slots stay in RAM; over the cap the least recently used goes to disk and comes back
         Fake m;
         sl::Store st;

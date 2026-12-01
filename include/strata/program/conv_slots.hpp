@@ -45,6 +45,10 @@ namespace strata::program::slots {
 /// A slot's place in a match: the index of the longest slot whose tokens are a proper prefix of `prompt`, in
 /// namespace `ns` (SIZE_MAX: none).  Equal lengths (not normally kept: a superseded slot is dropped) go to the one of
 /// session `sess`, then to the most recently used.  Pure, so conv_slots_test.cpp can walk it.
+/// A prefix's pictures, for the models whose slots keep conversations with pictures: the hash of the image rows (and
+/// their places) inside [0, len) of a token sequence, 0 when it has none.  The image tokens of two conversations are
+/// the same token, so the tokens alone would match one conversation's slot to another's pictures.
+using ImgAt = std::function<uint64_t(size_t len)>;
 struct Key {
     const int32_t* tokens = nullptr;
     size_t n = 0;
@@ -168,6 +172,7 @@ public:
         std::string path;                      // its file (disk tier, or written on the way there)
         uint64_t bytes = 0, used = 0;
         uint64_t ns = 0, sess = 0;
+        uint64_t img = 0;                      // the hash of its pictures (ImgAt of its length; 0: text only)
         BufP ram;                              // its bytes in RAM (the RAM tier), else null
     };
 
@@ -255,12 +260,16 @@ public:
 
     /// The conversation in the model (its snapshot's `tokens`) into a slot of namespace `ns` (session hint `sess`).
     /// The caller has checked that it may be set aside (long enough, text only, the default state).  `size_hint`: its
-    /// bytes, when known (room is made in RAM first).  false: not set aside.
-    bool put(const std::vector<int32_t>& tokens, uint64_t ns, uint64_t sess, const char* why, uint64_t size_hint = 0) {
+    /// bytes, when known (room is made in RAM first).  `img_at`: the conversation's pictures inside a prefix of it
+    /// (null: text only, as the caller checked).  false: not set aside.
+    bool put(const std::vector<int32_t>& tokens, uint64_t ns, uint64_t sess, const char* why, uint64_t size_hint = 0,
+             const ImgAt* img_at = nullptr) {
         if (!on()) return false;
+        const auto img = [&](size_t len) { return img_at != nullptr && *img_at ? (*img_at)(len) : (uint64_t) 0; };
         for (size_t i = slots_.size(); i-- > 0;)   // an earlier state of this conversation is superseded
             if (slots_[i].ns == ns && slots_[i].tokens.size() <= tokens.size() &&
-                std::equal(slots_[i].tokens.begin(), slots_[i].tokens.end(), tokens.begin()))
+                std::equal(slots_[i].tokens.begin(), slots_[i].tokens.end(), tokens.begin()) &&
+                slots_[i].img == img(slots_[i].tokens.size()))   // (... not the same text around other pictures)
                 drop(i);
         while (!slots_.empty() && slots_.size() >= (size_t) cfg_.max_slots) drop(lru_of(SIZE_MAX));
         const bool ram = ram_tier();
@@ -289,6 +298,7 @@ public:
         s.tokens = tokens;
         s.ns = ns;
         s.sess = sess;
+        s.img = img(tokens.size());
         s.bytes = buf->size();
         s.used = ++clock_;
         const uint64_t bytes = s.bytes;
@@ -331,15 +341,23 @@ public:
 
     /// The longest slot of namespace `ns` that `prompt` continues, back in the model: the tokens it covers (0: none;
     /// the model's state is then undefined only when a load failed - the caller resets it).  `tokens_out`: its tokens.
+    /// `img_at`: the prompt's pictures inside a prefix of it - a slot is this prompt's only with the same pictures in
+    /// it (null: the prompt has none, and neither has any slot).
     size_t take(const std::vector<int32_t>& prompt, uint64_t ns, uint64_t sess, std::vector<int32_t>& tokens_out,
-                bool& failed) {
+                bool& failed, const ImgAt* img_at = nullptr) {
         failed = false;
         if (!on()) return 0;
         std::vector<Key> keys(slots_.size());
         for (size_t i = 0; i < slots_.size(); ++i)
             keys[i] = {slots_[i].tokens.data(), slots_[i].tokens.size(), slots_[i].ns, slots_[i].sess, slots_[i].used};
-        const size_t best = best_match(keys.data(), keys.size(), prompt.data(), prompt.size(), ns, sess);
-        if (best == SIZE_MAX) return 0;
+        size_t best;
+        for (;;) {   // the longest slot the prompt continues, the pictures inside it this prompt's
+            best = best_match(keys.data(), keys.size(), prompt.data(), prompt.size(), ns, sess);
+            if (best == SIZE_MAX) return 0;
+            const uint64_t want = img_at != nullptr && *img_at ? (*img_at)(slots_[best].tokens.size()) : (uint64_t) 0;
+            if (slots_[best].img == want) break;
+            keys[best].n = 0;   // (the same tokens around other pictures: another conversation's - not a match)
+        }
         Slot& s = slots_[best];
         const size_t len = s.tokens.size();
         const bool from_ram = s.ram != nullptr;
