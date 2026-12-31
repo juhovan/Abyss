@@ -1068,6 +1068,8 @@ public:
         // STRATA_GLM_PREFILL_PROF: the prompt path's phase marks (an event on the stream, name = the phase just ended)
         void (*mark)(void* ctx, const char* name, void* stream) = nullptr;
         void* mark_ctx = nullptr;
+        // STRATA_PROJ_I8: Y[t][N] = X16[t][K] . W[N][K]^T over the layer's int8 weights (i8_tile.hpp); false: not taken
+        std::function<bool(const WSlot& w, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy, int Tn)> i8;
     };
     bool hy4_prompt_ok(std::string& why) const;
     /// a chunk of T tokens: {the rows kept across its layers, a layer's scratch} in bytes
@@ -1188,7 +1190,7 @@ public:
     bool fast_nc_gdp(int il, std::string& err);
     bool fast_nc_mqa(int il, int64_t p, std::string& err);
     bool fast_nc_dense(int il, std::string& err);
-    bool fast_nc_moe(int il, std::string& err);
+    bool fast_nc_moe(int il, std::string& err, bool forked = false);
     void nc_free();
     // the prompt path (nemochonk_prefill.cu; prefill_half's nc branches): nc_prompt_ok - every projection has an FP16
     // decode; nc_prompt_read - a site's stream write / read over the chunk's rows (0: the attention's read and a MoE
@@ -1214,7 +1216,7 @@ public:
     // (STRATA_NC_WIN_LANE=0: a window's experts on the GPU, as before v1.3.282); never the MTP block's
     bool nc_lane(int il, bool window) const;
     bool nc_moe_experts(int il, const void* vmd, const float* latq, void* hq, float* yl, const float* sh_out, float* ffn,
-                        std::string& err);
+                        std::string& err, int part = 3);
     bool nc_moe_up(int il, const float* yl, const float* sh_out, float* ffn, std::string& err, bool win = false);
     // the MTP block (blk.<n_layers>, load_mtp) as the drafter behind qwen35_fast_path.cu's q35_mtp_* hooks:
     // ---- nh (nemotron_fast_path.cu): a layer's Mamba-2 / attention / shared-expert weights (from qwen35_bind), the
@@ -1245,6 +1247,21 @@ public:
     void verify_rewind_nh(int kept);
     float* nc_mt_ = nullptr;       // the drafter's rows / the window's scratch (nc_alloc carves it; null: no MTP block)
     float* nc_buf_ = nullptr;      // the scratch (nc_alloc carves it)
+    void* nc_head2_ = nullptr;     // STRATA_NC_HEAD2: the output head's 2-bit copy (glmf::head2), made at its first use
+    bool nc_head2_made_ = false;
+    float* nc_sp_part_ = nullptr;   // STRATA_NC_SPARSE: fp4_sparse_down's scratch
+    unsigned* nc_sp_cnt_ = nullptr;
+    float* nc_win_h_ = nullptr;   // a verify window's conv rows [8][nc_conv_ch] (in nc_sp_part_'s block)
+    bool nc_win_rows_ = false;    // ... its GDP snapshots hold the states after the first column
+    bool nc_moe_up_rows(int il, const float* yl, float* ylr, void* ylq, const float* sh_out, float* ffn, int T, std::string& err);
+    bool nc_head2(const void* xq, int T, float* y, cudaStream_t s);   // false: the whole head instead
+    bool nc_fork_on();             // the second stream made, STRATA_NC_FORK
+    bool nc_moe_fork(int il, std::string& err);   // the router, the route on cs; the experts to moe_down on nc_side
+    bool nc_fork_early(int il) const;   // the route on the side stream too
+    void nc_fork_begin();          // F->cs <-> nc_side, behind the work so far ...
+    void nc_fork_end();            // ... and back
+    void nc_fork_join();           // cs waits for nc_side's work
+    bool nc_scq_done_ = false;     // (the layer's hc_step wrote the shortcut's q8_1 row with its read)
     void* nc_idx_ = nullptr;       // the MQA layers' indexer key caches and the token path's selection scratch
     float* nc_score_ = nullptr;    // ... a position's scores [ctx]
     int* nc_sel_ = nullptr;        // ... the chosen positions [idx_top_k]
@@ -1602,6 +1619,8 @@ public:
     int* glm_ids_h_ = nullptr;                             // (pinned: the rows' next tokens, staged)
     cudaEvent_t glm_ids_ev_ = nullptr;
     bool verify_part_q4x(const std::vector<int32_t>& toks, int64_t p0, std::string& err);   // qwen4exp's (one part)
+    void q4x_chain_init();
+    bool q4x_head_cols(int il, int T) const;
     bool q4x_mix_cols(float* R, int T, const float* norm, const WSlot& down, const WSlot& up, const WSlot* inject,
                       const float* out, const float* inj_prev, float* inj_out, float* x, void* xq, std::string& err);
     // qwen35moe's NextN block as the drafter (behind the dspark_* hooks; qwen35_fast_path.cu): a position's cache row
@@ -1865,6 +1884,7 @@ public:
     // STRATA_Q4X_DFLASH_FAST (default 1): with DFlash 2 loaded, qwen4exp's token keeps its early boundary and PLE
     // prefetch (STRATA_Q4X_EARLY_BOUNDARY / _PLE_SPEC); 0: both off with the drafter, as v1.3.246
     static bool dfl_fast_on();
+    const void* dfl_head2() const;   // the DFlash 2 drafter's 2-bit copy of the output head (null: none)
     int dflash_max() const;   // (drafts a step at most: the GGUF's block_size - 1, or STRATA_Q35_DFLASH_N)
     bool dspark_draft(int32_t y, int32_t* drafts, float* conf, std::string& err);
     /// Speculative sampling (spec_sampling.hpp; qwen35's NextN drafter on one part): with a request's sampler set,

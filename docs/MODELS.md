@@ -1,8 +1,9 @@
 # Model evaluation and reference benchmarks per GPU
 
-A guide to picking a model file and to the speed to expect on your PC. Every number was measured with Abyss and
-carries its Abyss version or date. Speeds are tok/s (from ms a token: 1000 / ms). "not measured" means nobody measured
-it, "–" means it does not apply. A setting that changes the answers (lossy) has its KL next to it.
+A guide to picking a model file and to the speed to expect on your PC. Figures from model cards are attributed to
+the card that published them.
+Speeds are tok/s (from ms a token: 1000 / ms). "not measured" means nobody measured it, "–" means it does not apply.
+A setting that changes the answers (lossy) has its KL next to it.
 
 日本語: [MODELS.ja.md](MODELS.ja.md)
 
@@ -16,6 +17,9 @@ it, "–" means it does not apply. A setting that changes the answers (lossy) ha
 | Ornith KL | KL against llama.cpp (its CPU backend) on the same GGUF. llama.cpp's own CPU and HIP backends differ by 0.027-0.029 |
 | swe-bench | our own coding tasks (llmbench). **60 tasks x 5** (resolved rate and pass@1), **L7 = 16 hard tasks** (x 3 or x 1), **6 tasks** for speed (t003 / t010 / t018 / t025 / t030 / t036, sampled, +-5% run to run), **8 tasks** for V4.1 (from 2026-10-23, greedy). tok/s end to end through the server |
 | one token at a time | decode without drafts (or n-gram drafts only); slower than swe-bench |
+| KL / top-token agreement | KL measures the difference between next-token probability distributions; top-token agreement counts positions where both runs predict the same most likely token. Compare results only when the reference and evaluation setup match. The [Abyss `--bench` check](BENCH.md#the-quality-check) compares a run with known-good output from the same model file |
+| task recovery | the mean of the quant's benchmark scores divided by the base model's mean, expressed as a percentage. Differences near 100% can fall within run-to-run variation |
+| relative RMSE | RMS error after dequantizing divided by the reference's RMS. This measures a specific tensor or table. For example, [unsloth's 1214 Engram guide](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/engram/README.md) reports a median per-row relative RMSE of 0.0762 for its IQ4_NL table vs BF16. That value applies to unsloth's table, not ISTA's |
 
 Test PC: a Ryzen AI Max+ 395 (Radeon 8060S, 94 GB RAM) with an RTX 5090 32 GB or an AI PRO R9700 32 GB on OCuLink (PCIe
 Gen4 x4). The model SSD went from an ORICO (~3.4 GB/s) to a Lexar NM790 (~6.7 GB/s) on the night of 2026-10-23. V4.1's
@@ -81,6 +85,26 @@ sequences, 2026-10-27): exact routing 48.5-53.4 ms a token (~19 tok/s, ~20 ms of
 V4.1 DSpark drafter (Lucebox's `deepseek41-dflash-draft`, DSpark-draft-Q2K-Q4K, 4.92 GB, ~1.67 GB of VRAM, opt-in,
 v1.3.53): the answers do not change. On the R9700 with the NM790, swe 8 tasks +16-19% (UD-IQ1_S: 40.0 ->
 47.5, 2026-10-24). No gain on an ORICO-class SSD (2026-10-23).
+
+### DeepSeek V4.1 Flash 1214 (BETA)
+
+The [ISTA-DASLab model card](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) compares the quants
+with DeepSeek's released base model (FP8 dense weights, FP4 routed experts) on AIME25 (16 runs), GPQA-Diamond (3 runs)
+and LiveCodeBench v6 (3 runs), at reasoning effort 50, temperature 1.0 and top-p 1.0. The differences between the base,
+IQ1_M and IQ2_XXS are within run-to-run variation. ISTA ran the quants in llama.cpp with the checkpoint's MXFP8 Engram
+upcast to BF16 and the base in vLLM; it didn't repeat the benchmarks with the downloadable IQ4_NL Engram.
+
+The Abyss probe uses the downloadable IQ4_NL Engram and measures agreement with the official IQ2_XS quant on 1,023
+positions of mixed-language text and code. Its reference is another quant, not the original checkpoint.
+
+| file | size | model-card task average / recovery | Abyss probe: KL / top-token agreement vs official IQ2_XS |
+| --- | ---: | --- | --- |
+| DeepSeek's released base | — | 93.83 / 100% | — |
+| `IQ1_S` (`--quant IQ1_S`) | 214.4 GB | 92.81 / 98.9% | KL not measured / 64.03% |
+| `IQ1_M` (`--model v41-1214-ista-gsq`) | 231.6 GB | 94.00 / 100.2% | 0.214 / 83.97% |
+| `IQ2_XXS` (`--quant IQ2_XXS`) | 249.4 GB | 93.52 / 99.7% | 0.173 / 84.07% |
+
+See [ISTA setup and timings](deepseek41/README.md#ista-daslab-1214-gsq-rco).
 
 ### GLM-5.3-Flash
 
@@ -149,6 +173,7 @@ a newspaper's headline read word for word and a photo described, in English and 
 | `Q4_K_M` ([ornith-ai/Ornith-1.5-35B-A3B-GGUF](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF); `--model ornith35`) | 21.7 GB | not measured | 8 / 12 / 16 GB: decode 155.9 / 208.7 / 262.1 tok/s (llama.cpp 106.4 / 132.8 / 173.4), prompts 2,202 / 3,118 / 3,685 (llama.cpp 1,638 / 2,168 / 3,197). With the whole file in VRAM (24 GB) llama.cpp is faster: decode 357.5 vs 322.4 (both drafting) | **the default**; 8-16 GB GPU + 32 GB RAM |
 | `Q5_K_M` / `Q6_K` / `Q8_0` (same repository; `--quant`) | – | not measured | not measured | – |
 | Cyber-Tiel-Coder-35B-A3B `UD-Q4_K_XL` / `UD-IQ3_XXS` ([peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP](https://huggingface.co/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP), MIT; `--model cyber-tiel-35b`, `--quant UD-IQ3_XXS`, v1.3.243; [MANUAL](MANUAL.md#setup-in-one-command)) | 22.7 / 13.6 GB | Abyss's 30-question security set: 30 of 30, no refusals; KL not measured. With sampling it sometimes thinks in English past 2,048 tokens before a Japanese answer | all in VRAM, 32K, 512 tokens, greedy, with the NextN drafter (81% accepted), code / Japanese: 344.6 / 326.6, 362.9 / 317.5 tok/s (27.5 / 18.7 GB, 2026-12-03) | a security / coding fine-tune of huihui's abliterated Ornith-1.5-35B-A3B; UD-IQ3_XXS for a 16 GB GPU |
+| MiniCPM-o 5.5 `Q4_K_M` / `mix_q3gud_im` / `Q8_0` ([openbmb/MiniCPM-o-5_5-gguf](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf), Apache-2.0; `--model minicpmo55`; [MANUAL](MANUAL.md#setup-in-one-command)) | 21.2 / 15.5 / 36.9 GB | KL not measured | RTX 5090, Q4_K_M and mix_q3gud_im all in VRAM (25.3 / 19.9 GiB used at 64K), 512 tokens, greedy, no drafter, 2026-12-31: Q4_K_M 316-318 tok/s for text and code, 348 for JSON, 429 for an edit; mix_q3gud_im 323-330, 357, 438. Prompts of 5K / 36K tokens: 27,276 / 20,007 and 22,354 / 17,685 tok/s. With 10 GB of VRAM for the experts: 205-256 and 269-324 tok/s, the same answers. Q8_0, a part of the experts in RAM: 246-264, 273, 311; prompts 16,938 / 17,203 | text and tools only: no pictures, sound or speech; thinking off by default |
 
 ### Laguna-S-2.1 (v1.3.140)
 
@@ -534,6 +559,7 @@ at 30K / 62K / 125K; `--context` up to 262,144, needles at 251K pass), NVIDIA, o
 `strata-vision`, up to 2,116 image tokens a picture; [SETTINGS](SETTINGS.md#images-on-nemochonk-nano); against
 llama.cpp with the same image rows, KL 0.0005-0.0014 over its greedy continuations of six picture prompts; the
 other files checked through the server); MTP drafts opt-in (`STRATA_NC_MTP=1`; from v1.3.282 code and short answers +12-14%, long prose and Japanese within 2% of plain decode).
+From v1.3.323 on an RTX 5090 + Ryzen 9 9950X, UD-Q4_K_XL through the server: 199 tok/s of text (149 in v1.3.322; 203 with drafts), prompts 7,290 / 13,610 / 15,430 tok/s at 4K / 16K / 32K (4,950 / 6,910 / 7,370).
 From v1.3.286 zephel01's Q6_K-MXFP4 is the recommended file: ~10% faster than UD-Q4_K_XL, a little further from the
 original (KL 0.0034 against 0.0014); take UD-Q4_K_XL for the closest file. Measured on an RTX 5090 (PCIe Gen4 x4) + 121 GB RAM, RAM tier 60 GB.
 Earlier, our own BF16 + MXFP4 conversion of Mistral's weights (59.9 GB, not on Hugging Face) against llama.cpp on the
@@ -948,8 +974,8 @@ English, Japanese, code and Markdown. The per-drafter tables (DFlash 2 / MTP / n
 
 | file (source) | size | quality | speed | use |
 | --- | ---: | --- | --- | --- |
-| `UD-Q4_K_XL` ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), shard 1 and the `engram/` table; `--model qwen4-35b`) | 24.7 GB + table 11.5 GB | KL 0.047, same top-1 92.9% (v1.3.250) | RTX 5090, all in VRAM (~25 GB), a 4K prompt + 512, median of 3: 220.9 tok/s (2026-12-04). v1.3.258 (the new files, 32K, 512 greedy tokens, median of 3 rounds): code n-gram 266.0 / DFlash 2 364.2 / MTP 355.3, Japanese DFlash 2 269.8 / MTP 272.6 | **the default**; a 32 GB GPU (setup writes DFlash 2; `--mtp` for MTP) Prompts since v1.3.304: 5K tokens 11,230 tok/s, 36K 12,320 (v1.3.303: 4,710 / 4,050). |
-| `UD-IQ2_XXS` (unsloth; `--quant UD-IQ2_XXS`) | 11.9 GB + table 11.5 GB | KL 0.216, 82.5% (v1.3.250) | ~12 GB, the same way: 240.5 (2026-12-04). The MTP setup writes (v1.3.250, the earlier MTP block, median of 5): Japanese 264.9, after 4K 282.1, code 293.1 | a 16 GB GPU (setup writes MTP) |
+| `UD-Q4_K_XL` ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), shard 1 and the `engram/` table; `--model qwen4-35b`) | 25.1 GB + table 11.5 GB (Dynamic v3.5 of 2026-12-28; 24.7 before) | v3.5: KL 0.040, the file before it 0.044 (four texts); the 2026-12-04 file KL 0.047, same top-1 92.9% (v1.3.250) | RTX 5090, all in VRAM (~25 GB), a 4K prompt + 512, median of 3: 220.9 tok/s (2026-12-04). v1.3.258 (the new files, 32K, 512 greedy tokens, median of 3 rounds): code n-gram 266.0 / DFlash 2 364.2 / MTP 355.3, Japanese DFlash 2 269.8 / MTP 272.6 | **the default**; a 32 GB GPU (setup writes DFlash 2; `--mtp` for MTP) Prompts since v1.3.304: 5K tokens 11,230 tok/s, 36K 12,320 (v1.3.303: 4,710 / 4,050). |
+| `UD-IQ2_XXS` (unsloth; `--quant UD-IQ2_XXS`) | 11.9 GB + table 11.5 GB (the file before Dynamic v3.5) | KL 0.171 (four texts; the v3.5 file, 12.4 GB: 0.204, so setup stays with this one); the 2026-12-04 file: KL 0.216, 82.5% (v1.3.250) | ~12 GB, the same way: 240.5 (2026-12-04). The MTP setup writes (v1.3.250, the earlier MTP block, median of 5): Japanese 264.9, after 4K 282.1, code 293.1 | a 16 GB GPU (setup writes MTP) |
 | `Q4_K_M` ([ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), 3 shards, the table IQ4_NL; `--model qwen4-35b-ggml`) | 32.9 GB | not measured | v1.3.258 (the new 3 shards, 2 runs each): code n-gram 251.0 / DFlash 2 330.8, Japanese 245.4 / 251.2, after 4K 238.0 (n-gram, `STRATA_DETERMINISTIC=1`), the 4K prompt 3,689 tok/s. The earlier one-file upload (36.0 GB): 222.0, ~23 GB (2026-12-04) | no MTP block in the file (a separate file, by hand) |
 | `Q8_0` (ggml-org; `--quant Q8_0`) | 49.0 GB | the KL reference | not measured | `--meta` for the NVFP4 conversion |
 | Dark-Frost-35B `UD-IQ4_XS` ([Blackfrost-AI/Dark-Frost-35B-GGUF](https://huggingface.co/Blackfrost-AI/Dark-Frost-35B-GGUF), experimental, layer 1's PLE bridge retuned; agree to the repo's terms first; `--model dark-frost-35b`, v1.3.259) | 20.5 GB + table 11.5 GB | not measured (KL); English, Japanese and code chat answers right | v1.3.259 (32K, 512 greedy, mean of 2): code n-gram 260.2 / MTP 356.1 / DFlash 2 339.7, Japanese 256.1 / 280.0 / 260.3, 4K prompt 3,651 tok/s, ~24 GB | a 32 GB GPU (setup writes MTP) |

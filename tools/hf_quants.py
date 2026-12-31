@@ -41,7 +41,8 @@ MOE_TYPES = frozenset({10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 3
 # glm_fast.cu GLMF_GU_PAIRS: a layer whose gate and up differ in type
 GU_PAIRS = frozenset({(16, 17), (17, 16), (16, 22), (22, 16), (17, 22), (22, 17), (18, 21), (21, 18), (19, 29),
                       (29, 19), (12, 14), (14, 12), (21, 12), (12, 21),
-                      (21, 23), (23, 21), (13, 14), (14, 13), (23, 13), (13, 23), (23, 14), (14, 23)})
+                      (21, 23), (23, 21), (13, 14), (14, 13), (23, 13), (13, 23), (23, 14), (14, 23),
+                      (22, 21), (21, 22), (19, 17), (17, 19), (29, 17), (17, 29)})
 # glm_fast.cu mv_type_ok: the dense matrices' quantized GEMV (F32 and BF16 too; EXL3 is not a GGUF type)
 MV_TYPES = frozenset({0, 30, 12, 13, 14, 8, 16, 18, 19, 23, 10, 11, 17, 22, 21, 29, 20, 7, 42, 2, 3, 143})
 # src/kernels/cpu/own_dot.cpp own_vec_dot_type: the CPU lane (the experts in RAM) - type -> its activation format;
@@ -286,6 +287,8 @@ def check_deepseek41(tensors: dict) -> list[tuple[str, str, str]]:
         if name in DS41_NOT_IN_PACK or name.endswith(DS41_NOT_IN_PACK_SUFFIX):
             continue
         if name.endswith(DS41_ENGRAM):
+            if t == 43 and name.endswith("per_layer_token_embd.weight") and dims[:1] == [ENGRAM_DIM]:
+                continue        # MXFP8 candidate: iq_pack.py requires the exact single-file 264-byte layout
             blk, size = ROW_TYPES.get(t, (0, 0))
             row = ENGRAM_DIM // blk * size if blk and ENGRAM_DIM % blk == 0 else 0
             if t == 24 and dims[:1] == [264]:

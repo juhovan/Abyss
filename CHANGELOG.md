@@ -7,6 +7,108 @@ only what changed and starts; the model is not downloaded again.
 Abyss numbers its own releases from v1.1.0 (zephel01/Abyss). v1.0.31 and older below are Project Maya's, which Abyss
 was copied from; DeepSeek V4 support (the `deepseek4` port) came on top of v1.0.31.
 
+## Unreleased
+
+## v1.3.329 - 2026-12-31
+
+**MiniCPM-o 5.5 reads long prompts up to 2.7 times faster on AMD; on NVIDIA, Qwen3.5-MoE answers no longer change with drafts.**
+
+- **Qwen4-35B-A3B writes about 1% faster** on an RTX 5090 (UD-Q4_K_XL, DFlash 2, six prompts: 527 -> 534 tok/s, the same answers): the attention indexer's key pooling adds its double-precision squares once a block instead of
+  once in each of its 128 threads (11.7 -> 6.1 us a launch, the same bits).
+- **Qwen3.5-MoE models (Ornith-1.5, Qwen3.5 / 3.6, MiniCPM-o 5.5): greedy answers with drafts now equal the ones without** on NVIDIA. The verify window's dense GEMVs summed in another order than the token path (Ornith-1.5-35B-A3B Q4_K_M: 5 of 8
+  answers parted, MiniCPM-o 5.5 Q4_K_M: 4 of 8), and so did its attention in a window across a change of the chunk size. `STRATA_Q35_VERIFY_EXACT`, until now for the dense models only, covers them. The speed is unchanged (Ornith-1.5-35B-A3B Q4_K_M on an RTX 5090: 373 -> 376 tok/s).
+- **AMD: long prompts of MiniCPM-o 5.5 are read up to 2.7 times faster** (Radeon AI PRO R9700, Q4_K_M: 31K tokens 21.4 -> 7.8 s, 5K 1.3 -> 0.9 s). The prompt's attention for models with fewer than 16
+  query heads a KV head now runs on the GPU's matrix instructions by default; `STRATA_Q35_PATTN=1` brings back the FP32 kernel. NVIDIA is unchanged.
+
+## v1.3.328 - 2026-12-31
+
+**Qwen4-35B-A3B writes about 6% faster on an RTX 5090.**
+- **Qwen4-35B-A3B writes about 6% faster** on an RTX 5090 (UD-Q4_K_XL, DFlash 2, six prompts: 502 -> 531 tok/s, the same greedy answers). The output head's 2-bit shortlist takes 131 instead of 248 us (the weights unpacked once
+  for all columns, the activations read together; the same bits), and the model's own head now uses it too (`STRATA_Q4X_HEAD2`, `0`: the full head as before). NVIDIA only.
+- `tools/mtp_greedy_check.py` and `tools/spec_exact_check.py` no longer call two failed, cut-off or cancelled answers "same": such a run is INVALID and the exit code is 1 (#97, by @nickles-lee).
+- README's PC table lists each model card's quality number and a DeepSeek V4.1 Flash 1214 pick for 16 GB VRAM + 96 GB RAM; docs/MODELS explains how to read the numbers (#96, by @nickles-lee).
+
+## v1.3.327 - 2026-12-31
+
+**MiniCPM-o 5.5 by OpenBMB: text and tools.**
+- **MiniCPM-o 5.5** by OpenBMB (`--model minicpmo55`, Apache-2.0, 35B-A3B): Q4_K_M (21.2 GB), `--quant mix_q3gud_im` (15.5 GB) or Q8_0 (36.9 GB). Text and tools only: no pictures, sound or speech yet. RTX 5090: Q4_K_M 316-318 tok/s
+  for text and code, mix_q3gud_im 323-330 (the same answers with 10 GB of VRAM for the experts), Q8_0 246-264 with a part of it in RAM. Not run on AMD yet.
+- The engine's code is the same as v1.3.326's.
+- Its thinking is off unless a request asks for it, as its maker set it; the server reads the answer accordingly. The mix_q3gud_im file carries an older chat template that always thinks, so setup puts the current one in the pack.
+
+## v1.3.326 - 2026-12-31
+
+**Qwen4-35B-A3B: setup installs unsloth's newer, more exact file, and Radeon cards get back the speed Hy4.1's support took. DeepSeek V4.1 Flash 1214 by ISTA gets a smaller file.**
+- AMD: Qwen4-35B-A3B with MTP on an AI PRO R9700, six prompts: 146.7 -> 150.5 tok/s, the same text. The Q1_0 case for Hy4.1 had made the experts' kernel heavier for every model. NVIDIA: the same answers and speed (RTX 5090).
+- Qwen4-35B-A3B (`--model qwen4-35b`): setup now installs unsloth's Dynamic v3.5 UD-Q4_K_XL of 2026-12-28 (25.1 GB), closer to the 8-bit file than the one before (KL 0.044 -> 0.040, four texts). RTX 5090: the same speed without
+  drafts and in reading prompts; with the DFlash 2 drafter 526 -> 502 tok/s over six answers (geometric mean), as the answers differ: an edit 983 -> 817, code 642 -> 669. A file from before stays in use, with a note. UD-IQ2_XXS stays
+  at the file before v3.5 (11.9 GB): the new one is further from the 8-bit file in all four texts (KL 0.171 -> 0.204).
+- Unsloth's v3.5 UD-IQ2_XXS, UD-IQ1_S and UD-IQ1_M did not start ("unresolved weights: blk.32.expert types 22/21/18"): experts whose gate and up are IQ2_S / IQ3_S, IQ1_S / IQ2_XS or IQ1_M / IQ2_XS now have a GPU kernel. UD-IQ2_XXS
+  was run on an RTX 5090 (the same score with a part of the experts on the CPU); the other two and AMD were compiled only.
+- DeepSeek V4.1 Flash 1214 by ISTA-DASLab (`--model v41-1214-ista-gsq`): `--quant IQ1_S` (104 GB + the Engram table) beside IQ1_M and IQ2_XXS, and `--engram mxfp8` for any of the three: unsloth's
+  lossless Engram table (202.8 GB) instead of IQ4_NL (110.6 GB). The engine reads its rows as published; pack and config get their own names (`pack-mxfp8`, `-mxfp8`). A download of a separate file
+  checks the free disk space first and stops when the disk is full (#95, by @nickles-lee).
+- By the author, RX 9070 XT 16 GB + 64 GB RAM, IQ1_S at 256K: 33.0 tok/s with IQ4_NL, 33.6 with MXFP8, no clear winner; the two tables' top tokens agree at 97.2% of 1,023 positions. IQ2_XXS with
+  MXFP8 is not run.
+- The same files on an RTX 5090 + 192 GB RAM (IQ4_NL), without / with the DSpark drafter: IQ1_S 91.7 / 107.5 tok/s, IQ1_M 82.1 / 95.5. IQ1_S predicts text a little worse (perplexity 3.99 against
+  3.68 on 12,000 tokens of English, code and Japanese).
+- Images: when the model cannot lend `abyss-vision` its GPU memory (or its measurement at the start fails), the encoder is no longer started. It has no CPU path: the server said "runs on the CPU"
+  while the encoder stayed on the GPU for as long as the server ran. A request with a picture now gets a 400 with the reason; text is unaffected. `strata-vision` and `"resident": true` behave as before
+  (#93, #94, by @sh-Tx2Lym; checked on an RX 9070 XT by the author and on an RTX 5090 here).
+
+## v1.3.325 - 2026-12-30
+
+**Qwen4-35B-A3B writes another 5% faster with drafts on NVIDIA RTX 50 cards, with the same answers.**
+- Qwen4-35B-A3B UD-Q4_K_XL (unsloth) with the DFlash 2 drafter, RTX 5090 + Ryzen 9 9950X, through the server, six answers of 512 tokens, geometric mean of two alternating runs a version: 490 -> 516 tok/s (Japanese 328 -> 348 and
+  296 -> 301, chat 423 -> 451, code 583 -> 623, JSON 645 -> 677, an edit 897 -> 947). Generation without drafts and prompt reading (~20,000 tok/s) are unchanged.
+- A draft check's router, routes and shared expert (gate, up, activation) run in one GPU launch, and a check whose experts are all in VRAM makes its routes in one block. `STRATA_Q4X_HEAD_COLS=0` brings the separate launches
+  back. RTX 50 series only; only the RTX 5090 was measured.
+- The arithmetic is unchanged, whatever `STRATA_ROUNDING` says: greedy answers were identical to v1.3.324's, with `compat`, with VRAM capped at 14 and 8 GB, and with and without drafts; so were those of
+  Qwen3.8-Flash-Next, Ornith-1.5-35B, Nemotron Cascade-3, GigaChat4, NemoChonk-Flash and Xing4.1. AMD: unchanged paths, compiled, not run.
+
+## v1.3.324 - 2026-12-30
+
+**Qwen4-35B-A3B writes 12% faster on the upper NVIDIA RTX 50 cards, and a setting chooses between speed and the earlier rounding.**
+- Qwen4-35B-A3B UD-Q4_K_XL (unsloth) with the DFlash 2 drafter, RTX 5090 + Ryzen 9 9950X, through the server, six answers of 512 tokens, geometric mean: 438 -> 489 tok/s (chat 354 -> 424, code 520 -> 584, JSON 566 -> 645,
+  an edit 794 -> 887; one Japanese prompt 259 -> 296, the other 330 -> 325: its new wording is drafted less well). Without drafts ~263 -> ~302. Reading prompts is unchanged (~20,000 tok/s).
+- A delta-net layer's projections, convolution, recurrence and output run in one GPU launch (`STRATA_Q4X_GDN_CHAIN`), and so does each hyper-connection read (`STRATA_Q4X_HC_CHAIN`, 364 MB more VRAM; off by itself when less than
+  1 GiB would stay free). The drafter picks its tokens with a 2-bit copy of the output head (`STRATA_Q4X_DFLASH_HEAD2`). Cards of compute capability 12 with 64 SMs or more; only the RTX 5090 was measured. AMD and older NVIDIA cards
+  keep the launches they had.
+- New: `STRATA_ROUNDING`. `fast` (default) uses the fastest kernels; `compat` rounds as v1.3.323 did, at its speed - six greedy answers were identical to v1.3.323's. With `fast` answers can differ in wording from v1.3.323's; the
+  quality measured the same (perplexity 4.1361 with both over 11,199 tokens), answers are the same with and without drafts, and a phrase hidden in prompts of 19,000, 36,000 and 56,000 tokens was found.
+- Greedy answers of Qwen3.8-Flash-Next, Qwen3.8-27B, Ornith-1.5-35B, Nemotron Cascade-3, GigaChat4, NemoChonk-Flash and Gemma 4 were identical to v1.3.323's. AMD: compiled, not run. Parts are adapted from Basalt (MIT, `third_party/basalt`).
+
+## v1.3.323 - 2026-12-30
+
+**Mistral 5 Nano (NemoChonk-Nano) reads long prompts twice as fast and writes 34% faster (NVIDIA RTX 50 series); DeepSeek V4.1 Flash 1214 from ISTA-DASLab's GSQ-RCO files.**
+- Mistral 5 Nano UD-Q4_K_XL (unsloth), RTX 5090 + Ryzen 9 9950X, through the server, without drafts, tok/s: prompts 4K 4,950 -> 7,290, 16K 6,910 -> 13,610, 32K 7,370 -> 15,430; text
+  generation (six answers of 256 tokens) 149 -> 199. With the opt-in MTP drafts (`STRATA_NC_MTP=1`) generation is 203.
+- Prompts: the GDP layers' recurrence and the sparse attention on tensor cores (`STRATA_NC_GDP_TC`, `STRATA_NC_DSA_ROW`), the projections in int8 (`STRATA_PROJ_I8`), a residual write and the next reads in one launch
+  (`STRATA_NC_FUSE`). Generation: the MoE beside the mixer on a second GPU stream (`STRATA_NC_FORK`), a 2-bit head that picks the rows the Q8_0 head scores (`STRATA_NC_HEAD2`), only the columns ReLU^2 leaves non-zero in the
+  experts' down product (`STRATA_NC_SPARSE`; MXFP4 experts). Each has a switch, in docs/MANUAL.
+- Answers can differ in wording from v1.3.322's (other rounding). Against the token path with the whole head (599 positions after 11,600 tokens), KL 0.0027 -> 0.0054, the same top token
+  97.2% -> 97.3%, perplexity 5.232 -> 5.239 (the reference 5.243). Most of the added KL is the 2-bit head's scores for unlikely tokens: `STRATA_NC_HEAD2=0` gave 0.0029. A passphrase hidden in a 4K, 16K and 32K
+  prompt was found each time. Greedy answers of Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Ornith-1.5-35B, Nemotron Cascade-3 and GigaChat4 were identical to v1.3.322's.
+- Measured with unsloth's UD-Q4_K_XL only; the other Nano files were not timed. AMD: compiled, not run. Parts are adapted from Basalt (MIT, `third_party/basalt`).
+
+**DeepSeek V4.1 Flash 1214: ISTA-DASLab's GSQ-RCO GGUFs in the setup (`--model v41-1214-ista-gsq`; PR #92, thanks to @nickles-lee).**
+- [ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+  at commit `02631ea9` (MIT): `IQ1_M` by default (121.0 GB backbone + the 110.6 GB Engram file) or `--quant IQ2_XXS`
+  (138.8 GB + the same Engram). Five root-level backbone shards (`of-00005`) plus a separate
+  `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`; setup downloads the Engram once per repo (the second quant hard-links
+  the checked file) and passes it to `iq_pack.py` with `--engram` (not the 1017 shard-6 name). `IQ1_S` is not offered:
+  its 52 `Q1_0` (type 41) expert tensors have not been checked with DeepSeek V4.1 yet. Added to the 1214 vision and DSpark
+  keys; settings docs list the key.
+- Checked on an RX 9070 XT 16 GB + Ryzen 7 9700X, 64 GB RAM tier, mirrored tuned config with lazy vision (256K;
+  steady 256-token decode / thinking / 5.9K prompt): `IQ1_M` 29.9 / 26.9 tok/s and 1,226 tok/s (512K 28.4 / 1,140;
+  1M 27.9 / 1,108), `IQ2_XXS` 28.0 / 25.2 and 914 tok/s (512K 28.6 / 909; 1M 27.5 / 842); the current official
+  IQ2_XS baseline measured 23.6 / 19.2 and 547 tok/s at 256K in the same setup. Image smoke returned `Red` for both.
+  On a fixed 1,023-position local mixed-language/code probe against the official IQ2_XS log-probabilities, `IQ1_M`
+  measured KL 0.214 / NLL 1.613 and `IQ2_XXS` 0.173 / 1.574 (reference NLL 1.525); matched AtomicChat IQ1_M/IQ2_XXS
+  controls measured KL 0.244 / 1.620 and 0.178 / 1.579.
+- Tests: pinned entry/shards/Engram hashes, the no-shard-6 collision regression, `--engram` pack arguments, sharing
+  the Engram across quants, and `fetch_files` checking the six real paths.
+
 ## v1.3.322 - 2026-12-30
 
 **Hy4.1-flash writes up to 1.8x as fast with the DFly2.1 drafter, ISTA-DASLab's GSQ-RCO files are registered, and Qwen4 and Qwen3.8-27B read prompts faster (NVIDIA).**

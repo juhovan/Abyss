@@ -1,8 +1,8 @@
 # モデル評価と GPU 別の参考ベンチマーク
 
-どのモデルファイルを選ぶか、手元の PC でどのくらいの速さが出るかの目安です。数値はすべて Abyss で測ったもので、
-行ごとに Abyss のバージョンか日付を書いています。速さは tok/s（ms/token からの換算は 1000 ÷ ms）。
-「未計測」は測っていない、「–」は該当なしです。答えが変わる（lossy な）設定には、その KL を横に書いています。
+どのモデルファイルを選ぶか、手元の PC でどのくらいの速さが出るかの目安です。モデルカードから引用した値には出典を示します。
+速さは tok/s（ms/token からの換算は 1000 ÷ ms）。「未計測」は測っていない、「–」は該当なしです。
+答えが変わる（lossy な）設定には、その KL を横に書いています。
 
 English: [MODELS.md](MODELS.md)
 
@@ -16,6 +16,9 @@ English: [MODELS.md](MODELS.md)
 | Ornith の KL | 同じ GGUF の llama.cpp（CPU バックエンド）に対する KL。llama.cpp 自身の CPU と HIP の差が 0.027〜0.029 |
 | swe-bench | 自前のコーディング問題（llmbench）。**60 問 × 5 回**（解決率と pass@1）、**L7 = 難問 16 問**（× 3 または × 1）、速さを見る **6 問**（t003 / t010 / t018 / t025 / t030 / t036、サンプリングあり、±5% 揺れる）、V4.1 用の **8 問**（2026-10-23〜、greedy）。tok/s はサーバー経由の通しの値 |
 | 1 トークンずつ | ドラフトなし（または n-gram のみ）の生成の速さ。swe-bench より遅く出る |
+| KL / 最上位トークンの一致率 | KL は次のトークンの確率分布の差、一致率は最も確率の高いトークンが同じ位置の割合。比較できるのは基準と評価条件が同じ場合に限る。[Abyss の `--bench` の品質チェック](BENCH.ja.md#品質チェック)では、同じモデルファイルを使った正常な実行の結果と照合する |
+| タスク回復率 | 量子化版のベンチマーク平均をベースモデルの平均で割った百分率。100% に近い場合、差は試行間のばらつきに収まることがある |
+| 相対 RMSE | 逆量子化後の RMS 誤差を基準の RMS で割った値。特定のテンソルや表の誤差を表す。たとえば [unsloth の 1214 Engram ガイド](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/engram/README.md)では、IQ4_NL 表の BF16 に対する行ごとの相対 RMSE の中央値は 0.0762。この値は unsloth の表に限ったもので、ISTA の表には当てはまらない |
 
 試験機: Ryzen AI Max+ 395（Radeon 8060S、RAM 94 GB）に、OCuLink（PCIe Gen4 x4）で RTX 5090 32 GB か AI PRO R9700 32 GB を
 つないだもの。モデルの SSD は 2026-10-23 夜に ORICO（約 3.4 GB/s）から Lexar NM790（約 6.7 GB/s）に替えた。V4.1 は SSD の速さで
@@ -78,6 +81,26 @@ R9700 + レーンの UD-IQ2_XXS（NM790、4 系列、2026-10-27）: 省略なし
 
 V4.1 の DSpark ドラフトモデル（Lucebox の `deepseek41-dflash-draft`、DSpark-draft-Q2K-Q4K、4.92 GB、VRAM 約 1.67 GB、opt-in、v1.3.53）:
 答えは変わらない。NM790 の R9700 で swe 8 問 +16〜19%（UD-IQ1_S: 40.0 → 47.5、2026-10-24）。ORICO クラスの SSD では効果なし（2026-10-23）。
+
+### DeepSeek V4.1 Flash 1214（BETA）
+
+[ISTA-DASLab のモデルカード](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)では、
+量子化版を DeepSeek の公開ベースモデル（dense は FP8、routed experts は FP4）と比較しています。AIME25（16 回）、
+GPQA-Diamond（3 回）、LiveCodeBench v6（3 回）を reasoning effort 50、temperature 1.0、top-p 1.0 で評価しました。
+ベースと IQ1_M、IQ2_XXS の差は試行間のばらつきの範囲内です。量子化版はチェックポイントの MXFP8 Engram を BF16 に変換して
+llama.cpp で、ベースは vLLM で評価しています。配布版の IQ4_NL Engram での再評価は行っていません。
+
+Abyss の測定では配布版の IQ4_NL Engram を使い、複数言語の文章とコードの計 1,023 位置で公式 IQ2_XS との一致を調べています。
+この比較の基準は量子化前のチェックポイントではなく、IQ2_XS 量子化版です。
+
+| ファイル | サイズ | モデルカードのタスク平均 / 回復率 | Abyss: 公式 IQ2_XS に対する KL / 最上位トークンの一致率 |
+| --- | ---: | --- | --- |
+| DeepSeek の公開ベースモデル | — | 93.83 / 100% | — |
+| `IQ1_S`（`--quant IQ1_S`） | 214.4 GB | 92.81 / 98.9% | KL は未計測 / 64.03% |
+| `IQ1_M`（`--model v41-1214-ista-gsq`） | 231.6 GB | 94.00 / 100.2% | 0.214 / 83.97% |
+| `IQ2_XXS`（`--quant IQ2_XXS`） | 249.4 GB | 93.52 / 99.7% | 0.173 / 84.07% |
+
+詳しくは [ISTA のセットアップと測定結果](deepseek41/README.md#ista-daslab-1214-gsq-rco) を参照してください。
 
 ### GLM-5.3-Flash
 
@@ -145,6 +168,7 @@ ornith-ai の公式 GGUF。Ornith-1.5-122B と同じ qwen35moe の経路で、Ne
 | `Q4_K_M`（[ornith-ai/Ornith-1.5-35B-A3B-GGUF](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)。`--model ornith35`） | 21.7 GB | 未計測 | 8 / 12 / 16 GB: 生成 155.9 / 208.7 / 262.1 tok/s（llama.cpp 106.4 / 132.8 / 173.4）、プロンプト 2,202 / 3,118 / 3,685（llama.cpp 1,638 / 2,168 / 3,197）。ファイル全体を VRAM に置く（24 GB）と llama.cpp のほうが速い: 生成 357.5 対 322.4（どちらも下書きあり） | **既定**。GPU 8〜16 GB ＋ RAM 32 GB |
 | `Q5_K_M` / `Q6_K` / `Q8_0`（同じリポジトリ。`--quant`） | – | 未計測 | 未計測 | – |
 | Cyber-Tiel-Coder-35B-A3B `UD-Q4_K_XL` / `UD-IQ3_XXS`（[peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP](https://huggingface.co/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP)、MIT。`--model cyber-tiel-35b`、`--quant UD-IQ3_XXS`、v1.3.243。[MANUAL](MANUAL.ja.md#まとめてセットアップ)） | 22.7 / 13.6 GB | Abyss のセキュリティ 30 問で 30 問、拒否 0。KL は未計測。サンプリングでは、日本語で答える前に英語の思考が 2,048 トークンを超えることがある | 全部 VRAM、32K、512 トークン、greedy、NextN 下書きあり（採用 81%）、コード / 日本語: 344.6 / 326.6、362.9 / 317.5 tok/s（27.5 / 18.7 GB、2026-12-03） | huihui の abliterated Ornith-1.5-35B-A3B をセキュリティとコード向けに追加学習したもの。UD-IQ3_XXS は 16 GB の GPU |
+| MiniCPM-o 5.5 `Q4_K_M` / `mix_q3gud_im` / `Q8_0`（[openbmb/MiniCPM-o-5_5-gguf](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf)、Apache-2.0。`--model minicpmo55`。[MANUAL](MANUAL.ja.md#まとめてセットアップ)） | 21.2 / 15.5 / 36.9 GB | KL は未計測 | RTX 5090、Q4_K_M と mix_q3gud_im は全部 VRAM（64K で 25.3 / 19.9 GiB 使用）、512 トークン、greedy、下書きなし、2026-12-31: Q4_K_M は文章とコードで 316〜318 tok/s、JSON 348、書き換え 429。mix_q3gud_im は 323〜330、357、438。5K / 36K トークンの読み込みは 27,276 / 20,007 と 22,354 / 17,685 tok/s。エキスパート用の VRAM を 10 GB にすると 205〜256 と 269〜324 tok/s で、回答は同じ。Q8_0 はエキスパートの一部を RAM に置いて 246〜264、273、311、読み込み 16,938 / 17,203 | 文章とツールのみ（画像・音声は未対応）。思考は既定でオフ |
 
 ### Laguna-S-2.1（v1.3.140）
 
@@ -517,6 +541,7 @@ CPU レーンで計算（既定でオン）、コンテキスト 131,072 トー�
 NVIDIA、GPU 1 枚です。v1.3.279 から、どのファイルも画像を読めます（unsloth の `mmproj-BF16.gguf` と `strata-vision`。
 画像 1 枚は画像トークン 2,116 個まで。[SETTINGS](SETTINGS.ja.md#nemochonk-nano-の画像)。同じ画像の行を与えた llama.cpp に
 対して、画像つきの 6 つのプロンプトの続きの KL は 0.0005～0.0014。ほかのファイルはサーバー経由で確認）。MTP のドラフトはオプトイン（`STRATA_NC_MTP=1`。v1.3.282 から、コードと短い回答は 12〜14% 速く、長い散文と日本語は下書きなしの 2% 以内）。v1.3.286 から推奨は zephel01 の Q6_K-MXFP4 です。UD-Q4_K_XL より約 1 割速く、元からのずれは少し大きくなります（KL 0.0034 と 0.0014）。
+v1.3.323 では、RTX 5090 + Ryzen 9 9950X、UD-Q4_K_XL、サーバー経由で、文章生成 199 tok/s（v1.3.322 は 149、下書きありは 203）、プロンプトは 4K / 16K / 32K で 7,290 / 13,610 / 15,430 tok/s（4,950 / 6,910 / 7,370）。
 元に最も近いものがほしいときは UD-Q4_K_XL を使ってください。測定はどれも RTX 5090（PCIe Gen4 x4）+ RAM 121 GB、RAM 層 60 GB。以前の確認として、Mistral の重みから我々が作った
 BF16 + MXFP4 の変換（59.9 GB、Hugging Face には未公開）を同じファイルの llama.cpp と比べて、位置ごとの KL 0.00059（4,590 位置）、
 1 位のトークンの一致 98.9%。ほかのファイルは読み込めますが、十分には測っていません。
@@ -922,8 +947,8 @@ n-gram）ごとの表と 16 GB に制限した値は [MANUAL](MANUAL.ja.md#qwen4
 
 | ファイル（入手先） | 大きさ | 品質 | 速さ | 向き |
 | --- | ---: | --- | --- | --- |
-| `UD-Q4_K_XL`（[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)、shard 1 と `engram/` のテーブル。`--model qwen4-35b`） | 24.7 GB ＋ テーブル 11.5 GB | KL 0.047、1 位の一致 92.9%（v1.3.250） | RTX 5090、全部 VRAM（約 25 GB）、4K のプロンプト + 512、3 回の中央値: 220.9 tok/s（2026-12-04）。v1.3.258（新しいファイル、32K、greedy 512 トークン、3 ラウンドの中央値）: コード n-gram 266.0 / DFlash 2 364.2 / MTP 355.3、日本語 DFlash 2 269.8 / MTP 272.6 | **既定**。32 GB の GPU（setup は DFlash 2 を書く。`--mtp` で MTP） プロンプトの読み込みは v1.3.304 から: 5K トークン 11,230 tok/s、36K 12,320 tok/s（v1.3.303 は 4,710 / 4,050）。 |
-| `UD-IQ2_XXS`（unsloth。`--quant UD-IQ2_XXS`） | 11.9 GB ＋ テーブル 11.5 GB | KL 0.216、82.5%（v1.3.250） | 約 12 GB、同じ測り方で 240.5（2026-12-04）。setup が書く MTP（v1.3.250、前の MTP ブロック、5 回の中央値）: 日本語 264.9、4K のあと 282.1、コード 293.1 | 16 GB の GPU（setup は MTP を書く） |
+| `UD-Q4_K_XL`（[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)、shard 1 と `engram/` のテーブル。`--model qwen4-35b`） | 25.1 GB ＋ テーブル 11.5 GB（2026-12-28 の Dynamic v3.5。その前は 24.7） | v3.5: KL 0.040、1 つ前のファイルは 0.044（4 つの文章）。2026-12-04 のファイル: KL 0.047、1 位の一致 92.9%（v1.3.250） | RTX 5090、全部 VRAM（約 25 GB）、4K のプロンプト + 512、3 回の中央値: 220.9 tok/s（2026-12-04）。v1.3.258（新しいファイル、32K、greedy 512 トークン、3 ラウンドの中央値）: コード n-gram 266.0 / DFlash 2 364.2 / MTP 355.3、日本語 DFlash 2 269.8 / MTP 272.6 | **既定**。32 GB の GPU（setup は DFlash 2 を書く。`--mtp` で MTP） プロンプトの読み込みは v1.3.304 から: 5K トークン 11,230 tok/s、36K 12,320 tok/s（v1.3.303 は 4,710 / 4,050）。 |
+| `UD-IQ2_XXS`（unsloth。`--quant UD-IQ2_XXS`） | 11.9 GB ＋ テーブル 11.5 GB（Dynamic v3.5 の 1 つ前のファイル） | KL 0.171（4 つの文章。v3.5 のファイル（12.4 GB）は 0.204 なので、セットアップはこちらのまま）。2026-12-04 のファイル: KL 0.216、82.5%（v1.3.250） | 約 12 GB、同じ測り方で 240.5（2026-12-04）。setup が書く MTP（v1.3.250、前の MTP ブロック、5 回の中央値）: 日本語 264.9、4K のあと 282.1、コード 293.1 | 16 GB の GPU（setup は MTP を書く） |
 | `Q4_K_M`（[ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)、3 分割、テーブルは IQ4_NL。`--model qwen4-35b-ggml`） | 32.9 GB | 未計測 | v1.3.258（新しい 3 分割、2 回ずつ）: コード n-gram 251.0 / DFlash 2 330.8、日本語 245.4 / 251.2、4K のあと 238.0（n-gram、`STRATA_DETERMINISTIC=1`）、4K のプロンプト 3,689 tok/s。以前の 1 ファイル版（36.0 GB）は 222.0、約 23 GB（2026-12-04） | ファイルに MTP ブロックはない（別ファイルを手で入れる） |
 | `Q8_0`（ggml-org。`--quant Q8_0`） | 49.0 GB | KL の基準 | 未計測 | NVFP4 の変換の `--meta` 用 |
 | Dark-Frost-35B `UD-IQ4_XS`（[Blackfrost-AI/Dark-Frost-35B-GGUF](https://huggingface.co/Blackfrost-AI/Dark-Frost-35B-GGUF)、実験版、1 層目の PLE の橋渡しを調整。先にリポジトリの条件に同意する。`--model dark-frost-35b`、v1.3.259） | 20.5 GB ＋ テーブル 11.5 GB | KL は未計測。英語・日本語・コードのチャットの答えは正しい | v1.3.259（32K、greedy 512、2 回の平均）: コード n-gram 260.2 / MTP 356.1 / DFlash 2 339.7、日本語 256.1 / 280.0 / 260.3、4K のプロンプト 3,651 tok/s、約 24 GB | 32 GB の GPU（setup は MTP を書く） |

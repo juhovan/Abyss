@@ -1374,6 +1374,9 @@ __device__ __forceinline__ float row_dot_t(const uint8_t* row, const block_q8_1*
     return warp_sum(s);
 }
 
+// Q1_0 = false: without that type's case (moe_gate_up_kernel on AMD: the case alone took the kernel from 192 to 216
+// vector registers, fewer waves at once, 41 -> 53 us a launch on an AI PRO R9700)
+template<bool Q1_0 = true>
 __device__ __forceinline__ float any_row_dot(int type, const void* w, int row, const void* xq, const float* xf,
                                              int n_in, int lane) {
     switch (type) {
@@ -1382,8 +1385,12 @@ __device__ __forceinline__ float any_row_dot(int type, const void* w, int row, c
         case kTypeQ8F: return row_dot_q8_0f((const uint8_t*) w + (size_t) row * (n_in / 32) * 34, xf, n_in, lane);
 #define GF_CASE(T) case T: return row_dot<T>((const uint8_t*) w + (size_t) row * rbytes<T>(n_in), (const block_q8_1*) xq, n_in, lane);
         GF_CASE(12) GF_CASE(13) GF_CASE(14) GF_CASE(8) GF_CASE(16) GF_CASE(18) GF_CASE(19) GF_CASE(23) GF_CASE(10) GF_CASE(11)
-        GF_CASE(17) GF_CASE(22) GF_CASE(21) GF_CASE(29) GF_CASE(20) GF_CASE(7) GF_CASE(42) GF_CASE(41) GF_CASE(2) GF_CASE(3) GF_CASE(143)
+        GF_CASE(17) GF_CASE(22) GF_CASE(21) GF_CASE(29) GF_CASE(20) GF_CASE(7) GF_CASE(42) GF_CASE(2) GF_CASE(3) GF_CASE(143)
 #undef GF_CASE
+        case 41:
+            if constexpr (Q1_0)
+                return row_dot<41>((const uint8_t*) w + (size_t) row * rbytes<41>(n_in), (const block_q8_1*) xq, n_in, lane);
+            return 0.0f;
         default: return 0.0f;
     }
 }
@@ -4513,6 +4520,21 @@ struct RouteColsArgs {
     unsigned int* cpu_seq[kRouteCols];
     int quiet;                        // the QUIET meeting (route_body) may skip the turns
 };
+__device__ __forceinline__ void route_cols_column(RouteArgs& a, const RouteColsArgs& c, int col) {   // (column col's own fields)
+    a.logits = c.logits[col];
+    a.x = c.x[col];
+    a.hash_ids = c.hash_ids[col];
+    a.d.plan_ptr = c.plan_ptr[col];
+    a.d.fetch_src = c.fetch_src[col];
+    a.d.scratch = c.scratch[col];
+    a.d.plan_w = c.plan_w[col];
+    a.d.plan_id = c.plan_id[col];
+    a.d.wait_seq = c.wait_seq[col];
+    a.d.cpu_flag = c.cpu_flag[col];
+    a.d.cpu_part = c.cpu_part[col];
+    a.d.cpu_seq = c.cpu_seq[col];
+    a.win_more = c.nc - 1 - col;
+}
 __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_cols_kernel(const __grid_constant__ RouteColsArgs c) {
     if (blockIdx.x == 0) route_prefetch_l2(c.a);
     STRATA_PDL_ENTRY();   // (pdl.hpp: before any global access)
@@ -4529,23 +4551,299 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_cols_kernel(const __g
     if (col >= c.nc) return;   // (never: a block a column)
     RouteArgs& a = *(RouteArgs*) sbuf;
     if (threadIdx.x == 0) {
-        a.logits = c.logits[col];
-        a.x = c.x[col];
-        a.hash_ids = c.hash_ids[col];
-        a.d.plan_ptr = c.plan_ptr[col];
-        a.d.fetch_src = c.fetch_src[col];
-        a.d.scratch = c.scratch[col];
-        a.d.plan_w = c.plan_w[col];
-        a.d.plan_id = c.plan_id[col];
-        a.d.wait_seq = c.wait_seq[col];
-        a.d.cpu_flag = c.cpu_flag[col];
-        a.d.cpu_part = c.cpu_part[col];
-        a.d.cpu_seq = c.cpu_seq[col];
-        a.win_more = c.nc - 1 - col;
+        route_cols_column(a, c, col);
     }
     __syncthreads();
     route_body<true>(a, c.sync, col, c.nc, c.quiet);
 }
+
+#if !defined(STRATA_USE_HIP)
+// A verify window's router, routes and shared expert in one launch (moe_head_cols): the shared expert's gate / up rows
+// beside the router's, not after the routes.  Blocks: HEAD_RB of four router rows (F32) and one for the shared gate's row;
+// HEAD_SB of four gate and four up rows (Q8_0), the last block of a 32-run making its swiglu + q8_1; then one a column,
+// which waits for the router's rows and routes (route_body, as moe_route_cols_kernel; every block it waits for comes
+// before it) unless head_quiet has the routes.  The weights go into registers before the PDL wait.  The sums are mvn_kernel_f's and mvn_kernel_ts<8, 4>'
+// (a warp a row, the row's four parts one after the other), the swiglu sh_swiglu_kernel's: the same bits
+constexpr int HEAD_E = 2048, HEAD_NE = 256, HEAD_FF = 512, HEAD_RB = HEAD_NE / 4 + 1, HEAD_SB = HEAD_FF / 4;
+struct HeadColsArgs {
+    RouteColsArgs c;
+    const float *w_router, *w_shg;   // [HEAD_NE][HEAD_E], [HEAD_E]
+    const uint8_t *w_sg, *w_su;      // Q8_0 [HEAD_FF][HEAD_E]
+    const float* x;                  // [nc][HEAD_E]
+    const block_q8_1* xq;            // [nc][HEAD_E / 32]
+    float *rlog, *shg;               // [nc][HEAD_NE], [nc]
+    float *sg, *su;                  // [nc][HEAD_FF]
+    block_q8_1* hq;                  // [nc][HEAD_FF / 32]
+    float limit;
+    unsigned int* cnt;               // zero between launches: router blocks done, the columns' word, a 32-run each [16], columns past the wait
+};
+template<int NC>
+__device__ __forceinline__ void head_router(const HeadColsArgs& a, int b) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool gate = b == HEAD_RB - 1, on = gate ? warp == 0 : warp < 4;
+    float4 w[HEAD_E / 128];
+    if (on) {
+        const float4* r = (const float4*) (gate ? a.w_shg : a.w_router + (size_t) (b * 4 + warp) * HEAD_E) + lane;
+#pragma unroll
+        for (int i = 0; i < HEAD_E / 128; ++i) w[i] = r[32 * i];
+    }
+    STRATA_PDL_ENTRY();
+    if (on) {
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < HEAD_E / 128; ++i) {
+            const float4 q = w[i];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float4 xx = ((const float4*) (a.x + (size_t) c * HEAD_E))[32 * i + lane];
+                acc[c] += q.x * xx.x + q.y * xx.y + q.z * xx.z + q.w * xx.w;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = warp_sum(acc[c]);
+            if (lane == 0) {
+                if (gate) a.shg[c] = v;
+                else a.rlog[(size_t) c * HEAD_NE + b * 4 + warp] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && !gate) {
+        __threadfence();
+        atomicAdd(a.cnt, 1u);
+    }
+}
+template<int NC>
+__device__ __forceinline__ void head_shared(const HeadColsArgs& a, int b) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
+    const int row = b * 4 + (warp & 3);
+    const bool on = warp < 8;
+    uint32_t wa[8], wb[8];
+    float wd[8];
+    if (on) {
+        const uint8_t* w = (warp < 4 ? a.w_sg : a.w_su) + (size_t) row * rbytes<8>(HEAD_E);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {   // (as mvn_kernel_q8s)
+            const uint8_t* p = w + (size_t) (8 * i + (lane >> 2)) * sizeof(block_q8_0);
+            const uint8_t* q = p + 2 + 8 * (lane & 3);
+            const uint32_t mis = (uint32_t) (uintptr_t) q & 2u;
+            const uint32_t* u = (const uint32_t*) (q - mis);
+            const uint32_t w0 = u[0], w1 = u[1], w2 = u[mis != 0u ? 2 : 1];
+            wa[i] = __funnelshift_r(w0, w1, 8u * mis);
+            wb[i] = __funnelshift_r(w1, w2, 8u * mis);
+            wd[i] = __half2float(((const block_q8_0*) p)->d);
+        }
+    }
+    STRATA_PDL_ENTRY();
+    __shared__ __align__(8) int xq[NC][512];
+    __shared__ float xd[NC][64];
+    __shared__ int last;
+    for (int e = tid; e < NC * 512; e += ROUTE_THREADS)
+        xq[e / 512][e % 512] = ((const int*) a.xq[(size_t) (e / 512) * 64 + e % 512 / 8].qs)[e & 7];
+    for (int e = tid; e < NC * 64; e += ROUTE_THREADS) xd[e / 64][e % 64] = __low2float(a.xq[e].ds);
+    __syncthreads();
+    if (on) {
+        float* y = warp < 4 ? a.sg : a.su;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float t = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int i = 2 * p; i < 2 * p + 2; ++i) {
+                    const int2 u = *(const int2*) &xq[c][64 * i + 2 * lane];
+                    int sumi = __dp4a((int) wa[i], u.x, 0);
+                    sumi = __dp4a((int) wb[i], u.y, sumi);
+                    acc += wd[i] * xd[c][8 * i + (lane >> 2)] * float(sumi);
+                }
+                t += warp_sum(acc);
+            }
+            if (lane == 0) y[(size_t) c * HEAD_FF + row] = t;
+        }
+    }
+    __syncthreads();
+    const int run = b / 8;
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(a.cnt + 2 + run, 1u) == 7u;
+        if (last) a.cnt[2 + run] = 0u;
+        __threadfence();
+    }
+    __syncthreads();
+    if (last && warp < NC) {
+        const float g0 = ld_l2(a.sg + (size_t) warp * HEAD_FF + run * 32 + lane), u0 = ld_l2(a.su + (size_t) warp * HEAD_FF + run * 32 + lane);
+        float v;
+        if (llama_clamp_on(a.limit)) v = llama_swiglu(g0, u0, a.limit);
+        else if (a.limit < 0.0f) v = neg_act(a.limit, g0, u0);
+        else {
+            const float g = fminf(g0, a.limit), u = fminf(fmaxf(u0, -a.limit), a.limit);
+            v = (g / (1.0f + expf(-g))) * u;
+        }
+        q8_1_store_warp(v, a.hq + (size_t) warp * (HEAD_FF / 32) + run, lane);
+    }
+}
+// The routes of a window whose experts are all in VRAM, by one block: a warp a column takes its top 8 (the largest key,
+// then the lowest index: block_topk512's ids), the softmax weights as route_body makes them, and the layer's table
+// entries; when every column is quiet (route_body's QUIET) the plans and the requests are written here, what the
+// columns' blocks would have written.  Else cnt[1] = 2 and those blocks route as before.  8 experts of 256, softmax,
+// no bias (moe_route_cols' head)
+template<int NC>
+__device__ __forceinline__ void head_quiet(const HeadColsArgs& h) {
+    const RouteColsArgs& c = h.c;
+    const RouteArgs& a = c.a;
+    const int tid = threadIdx.x, lane = tid & 31, col = tid >> 5;
+    constexpr int KT = 8, NV = HEAD_NE / 32;
+    route_prefetch_l2(a);
+    STRATA_PDL_ENTRY();
+    __shared__ unsigned long long s_tab[NC][KT];
+    __shared__ float s_lg[NC][KT], s_p[NC][KT], s_inv[NC];
+    __shared__ int s_id[NC][KT], s_q;
+    __shared__ unsigned int s_seq;
+    if (tid == 0) {
+        s_q = c.quiet;
+        const long long t0 = clock64();   // bounded like moe_wait (~60 s)
+        while (*(volatile unsigned int*) h.cnt < (unsigned int) (HEAD_RB - 1))
+            if (clock64() - t0 > (1ll << 36)) break;
+        h.cnt[0] = 0u;
+        __threadfence();
+    }
+    if (tid == 319) s_seq = ld_l2(a.d.seq);
+    __syncthreads();
+    bool ok = true;
+    if (tid == 318 && (a.d.route_error_d != nullptr ? ld_l2(a.d.route_error_d) != 0
+                                                     : a.d.route_error != nullptr && *(volatile int*) a.d.route_error != 0)) ok = false;
+    if (col < NC) {
+        const float* lg = c.logits[col];
+        float v[NV];
+        unsigned int key[NV];
+#pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            v[i] = ld_l2(lg + lane + 32 * i);
+            key[i] = topk_key(v[i]);
+            if (!isfinite(v[i])) ok = false;
+        }
+#pragma unroll 1
+        for (int t = 0; t < KT; ++t) {
+            unsigned int best = 0u;
+            int at = -1;
+#pragma unroll
+            for (int i = 0; i < NV; ++i)
+                if (key[i] > best) { best = key[i]; at = i; }
+            const unsigned int top = __reduce_max_sync(0xffffffffu, best);
+            const int e = (int) __reduce_min_sync(0xffffffffu, best == top && at >= 0 ? (unsigned int) (lane + 32 * at) : 0x7fffffffu);
+            if ((e & 31) == lane && e < HEAD_NE) {
+                s_id[col][t] = e;
+#pragma unroll
+                for (int i = 0; i < NV; ++i)
+                    if (i == e >> 5) { s_lg[col][t] = v[i]; key[i] = 0u; }
+            }
+            if (e >= HEAD_NE) ok = false;
+        }
+        __syncwarp();
+        if (lane < KT && ok) {
+            s_p[col][lane] = expf(s_lg[col][lane] - s_lg[col][0]);
+            s_tab[col][lane] = ld_l2(a.d.tab + (size_t) a.layer * HEAD_NE + s_id[col][lane]);
+            if (s_tab[col][lane] == 0ull) ok = false;
+        }
+        __syncwarp();
+        if (lane == 0) {
+            double sum = 0.0;
+#pragma unroll
+            for (int j = 0; j < KT; ++j) sum += (double) s_p[col][j];
+            s_inv[col] = (float) (a.norm_w ? 1.0 / fmax(sum, 6.103515625e-5) : 1.0);
+        }
+    }
+    if (!ok) s_q = 0;
+    __syncthreads();
+    const bool q = s_q != 0;
+    if (tid == 0) {
+        *(volatile unsigned int*) (h.cnt + 1) = q ? 1u : 2u;   // (the columns' blocks: leave, or route)
+        if (q) *a.d.seq = s_seq + (unsigned int) NC;
+    }
+    if (!q) return;
+    if (col < NC) {
+        MoeRequest* rq = (MoeRequest*) a.d.ring + ((s_seq + 1u + (unsigned int) col) % kRingSize);
+        if (lane < KT) {
+            const int id = s_id[col][lane];
+            const float p = s_p[col][lane];
+            const float w = a.w_scale == 1.0f ? __fmul_rn(p, s_inv[col]) : (float) ((double) p * s_inv[col] * a.w_scale);
+            c.plan_ptr[col][lane] = s_tab[col][lane];
+            c.fetch_src[col][lane] = 0ull;
+            c.plan_w[col][lane] = w;
+            c.plan_id[col][lane] = id;
+            rq->ids[lane] = id;
+            rq->w[lane] = w;
+            rq->promo_ptr[lane] = 0ull;
+            rq->pred[lane] = -1;
+            rq->cpu_src[lane] = 0ull;
+        }
+        if (lane == 8) {
+            *c.wait_seq[col] = 0u;
+            if (col == NC - 1) *a.d.pf_n = 0;
+            *c.cpu_flag[col] = 0;
+        }
+        if (lane == 9 && c.cpu_seq[col] != nullptr) {
+            c.cpu_seq[col][1] = c.cpu_seq[col][0];
+            c.cpu_seq[col][0] = 0u;
+        }
+        if (lane == 10) {
+            rq->layer = a.layer;
+            rq->error = 0;
+            rq->miss_mask = 0u;
+            rq->fetch_mask = 0u;
+            rq->promo_mask = 0u;
+            rq->cpu_mask = 0u;
+            rq->skip_mask = 0u;
+            rq->pf_n = 0;
+            rq->win_more = c.nc - 1 - col;
+        }
+        if (lane >= 16) for (int i = lane - 16; i < kAhead * kMaxK; i += 16) rq->ahead[i / kMaxK][i % kMaxK] = (short) -1;
+        __threadfence_system();
+        __syncwarp();
+        if (lane == 0) rq->seq = s_seq + 1u + (unsigned int) col;
+    }
+}
+template<int NC>
+__global__ void __launch_bounds__(ROUTE_THREADS) moe_head_cols_kernel(const __grid_constant__ HeadColsArgs h) {
+    const int b = blockIdx.x;
+    if (b < HEAD_RB) { head_router<NC>(h, b); return; }
+    if (b < HEAD_RB + HEAD_SB) { head_shared<NC>(h, b - HEAD_RB); return; }
+    const RouteColsArgs& c = h.c;
+    const int col = b - HEAD_RB - HEAD_SB - 1;
+    if (col < 0) { head_quiet<NC>(h); return; }
+    STRATA_PDL_ENTRY();
+    __shared__ unsigned int s_go;
+    if (threadIdx.x == 0) {
+        const long long t0 = clock64();   // bounded like moe_wait (~60 s)
+        while ((s_go = *(volatile unsigned int*) (h.cnt + 1)) == 0u)
+            if (clock64() - t0 > (1ll << 36)) break;
+        __threadfence();
+        if (atomicAdd(h.cnt + 18, 1u) == (unsigned int) NC - 1u) {   // (every column past it: ready for the next launch)
+            h.cnt[1] = 0u;
+            h.cnt[18] = 0u;
+        }
+    }
+    __syncthreads();
+    if (s_go == 1u) return;
+    __shared__ alignas(16) unsigned char sbuf[sizeof(RouteArgs)];
+    {
+        const uint32_t* src = (const uint32_t*) &c.a;
+        uint32_t* dst = (uint32_t*) sbuf;
+        for (int i = threadIdx.x; i < (int) (sizeof(RouteArgs) / 4); i += ROUTE_THREADS) dst[i] = src[i];
+    }
+    __syncthreads();
+    RouteArgs& a = *(RouteArgs*) sbuf;
+    if (threadIdx.x == 0) {
+        route_cols_column(a, c, col);   // (the columns take their turns by col here: no ticket)
+    }
+    __syncthreads();
+    route_body<true>(a, c.sync, col, c.nc, c.quiet);
+}
+#endif
 
 // moe_wait's work for a route with misses (`s_need`, the whole block): the host's response, applied
 __device__ void moe_wait_apply(const MoeDev& d, int n_embd, unsigned int s_need) {
@@ -5018,7 +5316,12 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
         const int per = (n_embd + n_chunks - 1) / n_chunks;
         const int r1 = min(n_embd, (chunk + 1) * per);
         for (int r = chunk * per + warp; r < r1; r += NW) {
-            const float v = any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);
+#if defined(STRATA_USE_HIP)
+            constexpr bool kShQ1_0 = TG == 41;   // (a Q1_0 shared expert beside other experts' types: gate_up_impl refuses it)
+#else
+            constexpr bool kShQ1_0 = true;
+#endif
+            const float v = any_row_dot<kShQ1_0>(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);
             if (lane == 0) sh_out[r] = v;
         }
         return;
@@ -7049,7 +7352,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
 bool moe_route_cols(const float* logits, size_t logit_stride, const float* bias, int n_expert, int k, float w_scale,
                     bool norm_w, int layer, const float* x, size_t x_stride, const MoeDev* mds, int nc,
                     unsigned int* sync, cudaStream_t s, int skip_from, unsigned long long cpu_plan, int promote_min,
-                    int pf_rank, int gating, const int* const* hash_ids, float skip_w, int skip_disk, bool quiet) {
+                    int pf_rank, int gating, const int* const* hash_ids, float skip_w, int skip_disk, bool quiet, const HeadCols* head) {
     // the launch a column's own settings, read once there (moe_route): with any that reads the shared state before
     // the column's turn - EARLY X's request slot, the LOSSY affinities' table reads - the caller routes column by column
     static const bool plain = [] {
@@ -7089,6 +7392,21 @@ bool moe_route_cols(const float* logits, size_t logit_stride, const float* bias,
         c.cpu_part[t] = m.cpu_part;
         c.cpu_seq[t] = m.cpu_seq;
     }
+#if !defined(STRATA_USE_HIP)
+    if (head != nullptr) {
+        HeadColsArgs h{};
+        h.c = c;
+        h.w_router = head->w_router; h.w_shg = head->w_shg; h.w_sg = (const uint8_t*) head->w_sg; h.w_su = (const uint8_t*) head->w_su;
+        h.x = x; h.xq = (const block_q8_1*) head->xq; h.rlog = const_cast<float*>(logits); h.shg = head->shg; h.sg = head->sg; h.su = head->su;
+        h.hq = (block_q8_1*) head->hq; h.limit = head->limit; h.cnt = sync + 16;
+        using Fn = void (*)(HeadColsArgs);
+        static constexpr Fn fn[] = {moe_head_cols_kernel<2>, moe_head_cols_kernel<3>, moe_head_cols_kernel<4>, moe_head_cols_kernel<5>,
+                                    moe_head_cols_kernel<6>, moe_head_cols_kernel<7>, moe_head_cols_kernel<8>};
+        pdl_launch(fn[nc - 2], HEAD_RB + HEAD_SB + 1 + nc, ROUTE_THREADS, 0, s, h);
+        launch_check("moe_head_cols");
+        return true;
+    }
+#endif
     pdl_launch(moe_route_cols_kernel, nc, ROUTE_THREADS, 0, s, c);
     launch_check("moe_route_cols");
 #if defined(STRATA_USE_HIP)
@@ -7318,9 +7636,11 @@ namespace {
 // the gate/up type pairs of a mixed layer that have a kernel (moe_gate_up_kernel<G, U>): the 2-bit i-quants among
 // themselves (unsloth's UD-IQ1_S Qwen3.8: IQ2_S / IQ2_XXS both ways), the 3-bit and the 1-bit pairs; Q4_K / Q6_K
 // (bartowski's Ling-3.2-air Q4_K_M: Q4_K gate + Q6_K up in layers 2-10); IQ3_S / Q4_K (its IQ3_XS, #62);
-// IQ3_S / IQ4_XS, Q5_K / Q6_K, IQ4_XS / Q5_K, IQ4_XS / Q6_K (orcarouter's Hy4.1-flash Mix-128G)
+// IQ3_S / IQ4_XS, Q5_K / Q6_K, IQ4_XS / Q5_K, IQ4_XS / Q6_K (orcarouter's Hy4.1-flash Mix-128G); IQ2_S / IQ3_S, IQ1_S /
+// IQ2_XS, IQ1_M / IQ2_XS (unsloth's Dynamic v3.5 Qwen4-35B-A3B: UD-IQ2_XXS, UD-IQ1_S, UD-IQ1_M)
 #define GLMF_GU_PAIRS(X) X(16, 17) X(17, 16) X(16, 22) X(22, 16) X(17, 22) X(22, 17) X(18, 21) X(21, 18) X(19, 29) X(29, 19) \
-    X(12, 14) X(14, 12) X(21, 12) X(12, 21) X(21, 23) X(23, 21) X(13, 14) X(14, 13) X(23, 13) X(13, 23) X(23, 14) X(14, 23)
+    X(12, 14) X(14, 12) X(21, 12) X(12, 21) X(21, 23) X(23, 21) X(13, 14) X(14, 13) X(23, 13) X(13, 23) X(23, 14) X(14, 23) \
+    X(22, 21) X(21, 22) X(19, 17) X(17, 19) X(29, 17) X(17, 29)
 
 bool gate_up_mixed(int gu_type, int up_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq,
                    void* hq, const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out,
@@ -7356,6 +7676,13 @@ bool gate_up_mixed(int gu_type, int up_type, const MoeDev& d, int k, int n_embd,
 void gate_up_impl(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                   const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s,
                   const MoeCols& mc, int up_type = -1) {
+#if defined(STRATA_USE_HIP)
+    if (sh_down != nullptr && sh_type == 41 && gu_type != 41) {   // (moe_gate_up_kernel's kShQ1_0: no model has this)
+        std::fprintf(stderr, "glm_fast moe_gate_up: a Q1_0 shared expert beside experts of type %d: not on AMD\n", gu_type);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
     if (up_type >= 0 && up_type != gu_type) {
         gate_up_mixed(gu_type, up_type, d, k, n_embd, n_ff, limit, xq, hq, sh_down, sh_type, sh_hq, n_ff_sh, sh_out, s,
                       mc);
@@ -8032,6 +8359,293 @@ bool argmax_cols(const float* x, int n, size_t ld, int T, int* out, float* mx, c
     launch_check("argmax_cols");
     return true;
 }
+
+// ---- the output head through a 2-bit copy of its rows (Q8_0 and Q6_K heads whose width is a multiple of 512): every row's score
+// approximated from the copy, then the rows near a column's 64th best scored again by row_dot - mv's own arithmetic, so
+// those logits are the whole head's bits.  The argmax and the sampler's list (<= 64) come from them; the other rows keep
+// their approximate score (a row past the 30th best can be missed: 16 of 6,963 columns, probability 8e-5 at most).  Adapted from Basalt (MIT, third_party/basalt): the copy's fit and tile layout from
+// include/basalt/kernels/head_proxy.cuh, the histogram's cutoff from src/kernels/cuda/mx_vhead.cu; changed: every row's
+// score written, the columns of a window over one read of a tile, dp4a rather than tensor cores, rescoring by row_dot<8>
+#if !defined(STRATA_USE_HIP)
+namespace {
+constexpr int HP_BINS = 1024, HP_COLS = 8, HP_KEEP = 64;
+constexpr float HP_BIN = 8.0f;     // bins a logit
+constexpr float HP_DELTA = 4.0f;   // scored again: within this of the 64th best tile maximum
+struct HpScratch {   // left zeroed (hist, done) by the scoring's last block
+    unsigned hist[HP_COLS][HP_BINS];
+    float thr[HP_COLS];
+    unsigned done;
+    unsigned n_rows[HP_COLS], n_calls;   // STRATA_NC_HEAD2_STAT: the rows scored again
+};
+__device__ __forceinline__ int hp_level(float w, float sh) {
+    return sh == 0.0f ? 2 : min(3, max(0, (int) floorf(w / sh + 2.0f)));
+}
+// weights 32 i .. 32 i + 31 of the head's rows as floats: Q8_0, or Q6_K (ggml's dequantize_row_q6_K: a scale a 16)
+template<int TY>
+__device__ __forceinline__ void hp_weights(const void* q, long long i, float* w) {
+    if constexpr (TY == 8) {
+        const block_q8_0* b = (const block_q8_0*) q + i;
+        const float d = __half2float(b->d);
+        for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    } else {
+        const block_q6_K* b = (const block_q6_K*) q + i / 8;
+        const int g = (int) (i % 8), half = g / 4, part = g % 4;   // (128 values a half: ql[64], qh[32]; part: which 2 bits)
+        const uint8_t* ql = b->ql + half * 64 + (part & 1) * 32;
+        const uint8_t* qh = b->qh + half * 32;
+        const float d = __half2float(b->d);
+        for (int l = 0; l < 32; ++l) {
+            const int lo = part < 2 ? ql[l] & 15 : ql[l] >> 4, hi = (qh[l] >> (2 * part)) & 3;
+            w[l] = d * (float) b->scales[2 * g + l / 16] * (float) ((lo | (hi << 4)) - 32);
+        }
+    }
+}
+// a thread a 32-weight group: four levels at the best of six steps, the scale then half unshrunk (sqrt(|w|^2 / <w, w^>))
+template<int TY>
+__global__ void hp_pack_kernel(const void* __restrict__ q, long long n, int nb, uint32_t* __restrict__ wq,
+                               uint16_t* __restrict__ sc) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * nb) return;
+    const long long row = i / nb;
+    const int g = (int) (i % nb);
+    float w[32], amax = 1e-9f;
+    hp_weights<TY>(q, i, w);
+    for (int l = 0; l < 32; ++l) amax = fmaxf(amax, fabsf(w[l]));
+    float best_s = amax / 1.5f, best_e = INFINITY;
+    for (int t = 0; t < 6; ++t) {
+        const float st = amax / 1.5f * (1.0f - 0.1f * (float) t), sh = __half2float(__float2half(st));
+        float e = 0.0f;
+        for (int l = 0; l < 32; ++l) { const float r = ((float) hp_level(w[l], sh) - 1.5f) * sh - w[l]; e += r * r; }
+        if (e < best_e) { best_e = e; best_s = st; }
+    }
+    __half hs = __float2half(best_s);
+    const float sh = __half2float(hs);
+    float ww = 0.0f, wr = 0.0f;
+    uint32_t words[2] = {0u, 0u};
+    for (int l = 0; l < 32; ++l) {
+        const int lv = hp_level(w[l], sh);
+        ww += w[l] * w[l];
+        wr += w[l] * ((float) lv - 1.5f) * sh;
+        words[l >> 4] |= (uint32_t) lv << (8 * (l & 3) + 2 * ((l & 15) >> 2));
+    }
+    if (wr > 0.0f) hs = __float2half(sh * sqrtf(ww / wr));
+    const size_t at = ((size_t) (row >> 5) * (nb / 2) + g / 2) * 32 + (row & 31);
+    wq[at * 4 + 2 * (g & 1)] = words[0];
+    wq[at * 4 + 2 * (g & 1) + 1] = words[1];
+    sc[at * 2 + (g & 1)] = __half_as_ushort(hs);
+}
+// a tile of 32 rows a block (lane = row), four warps over the width; the columns after one read of the tile
+template<int NB, int NC>
+__global__ void __launch_bounds__(128) hp_score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
+                                                       const block_q8_1* __restrict__ x, float* __restrict__ y, long long ld,
+                                                       int n_rows, HpScratch* __restrict__ hs) {
+    constexpr int NW = NB / 8;   // uint4 a warp
+    static_assert(NB <= 128);
+    __shared__ __align__(16) int xi[NC][NB * 8];
+    __shared__ float xs[NC][NB], xd[NC][NB], red[NC][4][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x;
+    const size_t base = ((size_t) tile * (NB / 2) + warp * NW) * 32 + lane;
+    uint4 w[NW];
+    uint32_t c[NW];
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {   // (the copy never changes: read before the wait)
+        w[j] = __ldcs(wq + base + (size_t) j * 32);
+        c[j] = __ldcs(sc + base + (size_t) j * 32);
+    }
+    STRATA_PDL_ENTRY();
+    // every column's activations are asked for before the first is stored: one wait a pass, not one a column
+    for (int i = tid; i < NB * 8; i += 128) {
+        int q[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) q[t] = ((const int*) x[(size_t) t * NB + i / 8].qs)[i % 8];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) xi[t][i] = q[t];
+    }
+    if (tid < NB) {
+        float d[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) d[t] = __low2float(x[(size_t) t * NB + tid].ds);
+#pragma unroll
+        for (int t = 0; t < NC; ++t) xd[t][tid] = d[t];
+    }
+    __syncthreads();
+    if (tid < NB)
+#pragma unroll
+        for (int t = 0; t < NC; ++t) {
+            const int4 qa = *(const int4*) &xi[t][tid * 8], qb = *(const int4*) &xi[t][tid * 8 + 4];
+            int sum = __dp4a(0x01010101, qa.x, __dp4a(0x01010101, qa.y, __dp4a(0x01010101, qa.z, __dp4a(0x01010101, qa.w, 0))));
+            sum = __dp4a(0x01010101, qb.x, __dp4a(0x01010101, qb.y, __dp4a(0x01010101, qb.z, __dp4a(0x01010101, qb.w, sum))));
+            xs[t][tid] = 1.5f * xd[t][tid] * (float) sum;
+        }
+    __syncthreads();
+    // the weights' four byte lanes are taken apart once for all columns (the column loop is the inner one); a column's
+    // terms keep their order, so the sums are the same bits as column by column
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        const uint32_t v[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int g = 2 * (warp * NW + j) + h;
+            int m[2][4];
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+#pragma unroll
+                for (int l = 0; l < 4; ++l) m[k][l] = (int) ((v[2 * h + k] >> (2 * l)) & 0x03030303u);
+            const float cs = __half2float(__ushort_as_half((unsigned short) (h ? c[j] >> 16 : c[j] & 0xffffu)));
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                int P = 0;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int4 q = *(const int4*) &xi[t][g * 8 + k * 4];
+                    P = __dp4a(m[k][0], q.x, P);
+                    P = __dp4a(m[k][1], q.y, P);
+                    P = __dp4a(m[k][2], q.z, P);
+                    P = __dp4a(m[k][3], q.w, P);
+                }
+                acc[t] += cs * (xd[t][g] * (float) P - xs[t][g]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NC; ++t) red[t][warp][lane] = acc[t];
+    __syncthreads();
+    for (int t = warp; t < NC; t += 4) {
+        const int row = tile * 32 + lane;
+        float v = red[t][0][lane] + red[t][1][lane] + red[t][2][lane] + red[t][3][lane];
+        if (row < n_rows) y[(size_t) t * ld + row] = v;
+        else v = -INFINITY;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (lane == 0 && v > -INFINITY)
+            atomicAdd(&hs->hist[t][min(HP_BINS - 1, max(0, (int) floorf(v * HP_BIN) + HP_BINS / 2))], 1u);
+    }
+    // the last block: each column's cutoff - 64 tiles hold a row at or above the bin, so the 64th best row is no lower
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicInc(&hs->done, gridDim.x - 1) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int t = warp; t < NC; t += 4) {
+        unsigned run = 0;
+        int bin = -1;
+        for (int r = HP_BINS / 32 - 1; r >= 0; --r) {
+            const unsigned n = __ldcg(&hs->hist[t][r * 32 + lane]);
+            hs->hist[t][r * 32 + lane] = 0u;
+            if (bin >= 0) continue;
+            unsigned suf = n;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) HP_KEEP);
+            if (m) bin = r * 32 + 31 - __clz((int) m);
+            else run += __shfl_sync(0xffffffffu, suf, 0);
+        }
+        if (lane == 0) hs->thr[t] = bin > 0 ? (float) (bin - HP_BINS / 2) / HP_BIN - HP_DELTA : -INFINITY;
+    }
+}
+// the rows at or above their column's cutoff by row_dot<TY>, a warp a row; a block takes every gridDim-th group of 4 rows
+// (the frequent tokens sit together at the front of the vocabulary)
+template<int TY>
+__global__ void __launch_bounds__(512) hp_rescore_kernel(const uint8_t* __restrict__ w, const block_q8_1* __restrict__ x,
+                                                         float* __restrict__ y, long long ld, int n_in, int n_rows, int T,
+                                                         HpScratch* __restrict__ hs, int stat) {
+    __shared__ int list[2048];
+    __shared__ int cnt;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, n4 = n_rows / 4;
+    STRATA_PDL_ENTRY();
+    const size_t rb = rbytes<TY>(n_in);
+    for (int t = 0; t < T; ++t) {
+        const float th = __ldcg(&hs->thr[t]);
+        float* yt = y + (size_t) t * ld;
+        for (int k0 = 0; k0 * (int) gridDim.x + (int) blockIdx.x < n4; k0 += 512) {
+            if (tid == 0) cnt = 0;
+            __syncthreads();
+            const int r4 = (k0 + tid) * gridDim.x + blockIdx.x;
+            if (r4 < n4) {
+                const float* yr = yt + 4 * r4;   // (the scratch is not 16-byte aligned)
+                const float4 v = {__ldcg(yr), __ldcg(yr + 1), __ldcg(yr + 2), __ldcg(yr + 3)};
+                const int n = (v.x >= th) + (v.y >= th) + (v.z >= th) + (v.w >= th);
+                if (n) {
+                    int at = atomicAdd(&cnt, n);
+                    if (v.x >= th) list[at++] = 4 * r4;
+                    if (v.y >= th) list[at++] = 4 * r4 + 1;
+                    if (v.z >= th) list[at++] = 4 * r4 + 2;
+                    if (v.w >= th) list[at++] = 4 * r4 + 3;
+                }
+            }
+            __syncthreads();
+            const int n = cnt;
+            for (int i = warp; i < n; i += 16) {
+                const int row = list[i];
+                const float s = row_dot<TY>(w + (size_t) row * rb, x + (size_t) t * (n_in / 32), n_in, lane);
+                if (lane == 0) yt[row] = s;
+            }
+            if (stat && tid == 0 && n) atomicAdd(&hs->n_rows[t], (unsigned) n);
+            __syncthreads();
+        }
+    }
+    if (stat && tid == 0 && blockIdx.x == 0) atomicAdd(&hs->n_calls, 1u);
+}
+size_t hp_tiles(long long n) { return (size_t) (n + 31) / 32; }
+}  // namespace
+
+bool head2_supported(int type, int n_in, long long n) {
+    return (type == 8 || type == 14) && (n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096) && n % 4 == 0;
+}
+size_t head2_bytes(int n_in, long long n) { return hp_tiles(n) * (size_t) (n_in / 64) * 32 * 20 + sizeof(HpScratch); }
+bool head2_pack(int type, const void* w, int n_in, long long n, void* copy, cudaStream_t s) {
+    const size_t lv = hp_tiles(n) * (size_t) (n_in / 64) * 32 * 16;
+    cudaMemsetAsync(copy, 0, head2_bytes(n_in, n), s);
+    const unsigned blocks = (unsigned) ((n * (n_in / 32) + 255) / 256);
+    uint16_t* sc = (uint16_t*) ((char*) copy + lv);
+    if (type == 14) hp_pack_kernel<14><<<blocks, 256, 0, s>>>(w, n, n_in / 32, (uint32_t*) copy, sc);
+    else hp_pack_kernel<8><<<blocks, 256, 0, s>>>(w, n, n_in / 32, (uint32_t*) copy, sc);
+    launch_check("head2_pack");
+    return true;
+}
+bool head2(const void* copy, int type, const void* w, const void* xq, int n_in, int n, int T, float* y, long long ld, cudaStream_t s) {
+    if (T < 1 || T > HP_COLS) return false;
+    static const int stat = getenv("STRATA_NC_HEAD2_STAT") != nullptr;
+    const size_t tiles = hp_tiles(n), lv = tiles * (size_t) (n_in / 64) * 32 * 16;
+    const uint4* wq = (const uint4*) copy;
+    const uint32_t* sc = (const uint32_t*) ((const char*) copy + lv);
+    HpScratch* hs = (HpScratch*) ((char*) copy + lv + lv / 4);
+    const block_q8_1* x = (const block_q8_1*) xq;
+#define HP_T(NB, NC) case NC: pdl_launch(hp_score_kernel<NB, NC>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, x, y, ld, n, hs); break;
+#define HP_W(NB) switch (T) { HP_T(NB, 1) HP_T(NB, 2) HP_T(NB, 3) HP_T(NB, 4) HP_T(NB, 5) HP_T(NB, 6) HP_T(NB, 7) HP_T(NB, 8) }
+    if (n_in == 3072) { HP_W(96) } else if (n_in == 4096) { HP_W(128) } else if (n_in == 2560) { HP_W(80) } else { HP_W(64) }
+#undef HP_W
+#undef HP_T
+    pdl_launch(type == 14 ? hp_rescore_kernel<14> : hp_rescore_kernel<8>, dim3((unsigned) ((n / 4 + 511) / 512)), dim3(512), 0, s,
+               (const uint8_t*) w, x, y, ld, n_in, n, T, hs, stat);
+    launch_check("head2");
+    if (stat) {
+        static int k = 0;
+        if (++k % 256 == 0) {
+            HpScratch h;
+            cudaStreamSynchronize(s);
+            cudaMemcpy(&h, hs, sizeof(h), cudaMemcpyDeviceToHost);
+            std::fprintf(stderr, "head2: %u calls, rows scored again a call: %.0f (column 0)\n", h.n_calls,
+                         (double) h.n_rows[0] / (h.n_calls ? h.n_calls : 1));
+        }
+    }
+    return true;
+}
+#else
+bool head2_supported(int, int, long long) { return false; }
+size_t head2_bytes(int, long long) { return 0; }
+bool head2_pack(int, const void*, int, long long, void*, cudaStream_t) { return false; }
+bool head2(const void*, int, const void*, const void*, int, int, int, float*, long long, cudaStream_t) { return false; }
+#endif
 
 // strata/kernels/module_warm.hpp: this file's module loaded now (CUDA's lazy loading: else at its first launch)
 void warm_module() {
